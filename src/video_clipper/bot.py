@@ -54,7 +54,7 @@ from .source import (
     resolve_open_ends_after_download,
 )
 from .storage import describe, sweep
-from .timecode import format_moment, format_retention, human_duration, human_timecode
+from .timecode import floor_ms, format_moment, format_retention, human_duration, human_timecode
 
 log = logging.getLogger("video_clipper")
 
@@ -600,7 +600,7 @@ def clip_for_bot(
     if whole:
         if src.info.duration <= 0:
             raise ValueError("не удалось определить длительность ролика")
-        segments = [Segment(0.0, round(src.info.duration, 3))]
+        segments = [Segment(0.0, floor_ms(src.info.duration))]
     shifted = shift_segments(segments, src.offset)
     validate_segments(shifted, duration=src.info.duration or None)
 

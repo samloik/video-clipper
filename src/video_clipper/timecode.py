@@ -17,6 +17,7 @@ with a message that names the offending value.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 
@@ -99,6 +100,17 @@ def parse_timecode(value: str | int | float) -> float:
     if seconds < 0:
         raise ValueError(f"Таймкод не может быть отрицательным: {value!r}")
     return round(seconds + millis / 1000, 3)
+
+
+def floor_ms(seconds: float) -> float:
+    """Round *down* to whole milliseconds.
+
+    Timecodes are millisecond-precision, so a length taken from ffprobe
+    (``235.473503``) must never become a timecode *past* that length: the end of
+    «весь ролик» is 235.473, not 235.474. Rounding half-up produced exactly such
+    an end and the range validator then rejected the segment it had just built.
+    """
+    return math.floor(float(seconds) * 1000 + 1e-6) / 1000
 
 
 def format_timecode(seconds: float, decimals: int = 3) -> str:

@@ -6,6 +6,7 @@ from video_clipper.timecode import (
     filename_timecode,
     format_moment,
     format_retention,
+    floor_ms,
     format_timecode,
     parse_retention,
     parse_timecode,
@@ -177,3 +178,19 @@ class TestFormatRetention:
     def test_moment_has_date_and_time(self):
         text = format_moment(1794048358)
         assert text.count(".") == 1 and " в " in text
+
+
+class TestFloorMs:
+    def test_rounds_down_to_a_whole_millisecond(self):
+        assert floor_ms(235.473503) == 235.473
+        assert floor_ms(0.0009) == 0.0
+
+    def test_whole_values_survive_float_noise(self):
+        """0.7 * 1000 == 699.999… — наивный floor дал бы 0.699."""
+        assert floor_ms(0.7) == 0.7
+        assert floor_ms(28.2) == 28.2
+        assert floor_ms(55) == 55.0
+
+    def test_never_returns_more_than_the_input(self):
+        for value in (235.473503, 3.9999999, 1.0005, 61.0001):
+            assert floor_ms(value) <= value

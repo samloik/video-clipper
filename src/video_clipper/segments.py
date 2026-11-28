@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .timecode import filename_timecode, format_timecode, parse_timecode
+from .timecode import filename_timecode, floor_ms, format_timecode, parse_timecode
 
 _TRANSLIT = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh",
@@ -301,7 +301,10 @@ def validate_segments(
             )
         if is_open_end(seg):
             continue
-        if duration and seg.end > duration + 1e-6:
+        # Таймкоды живут с точностью до миллисекунды, поэтому конец, посчитанный
+        # из длительности (235.473503 → 235.474), не считается выходом за ролик:
+        # допуск 1e-6 отвергал отрезок, который приложение само же и построило.
+        if duration and seg.end > duration + 1e-3:
             raise ValueError(
                 f"Отрезок {seg.label} выходит за длительность видео ({format_timecode(duration)})"
             )
@@ -321,7 +324,7 @@ def resolve_open_ends(segments: list[Segment], duration: float) -> list[Segment]
     if duration <= 0:
         raise ValueError("не удалось определить длительность ролика для «до конца»")
     return [
-        Segment(seg.start, round(duration, 3), seg.name) if is_open_end(seg) else seg
+        Segment(seg.start, floor_ms(duration), seg.name) if is_open_end(seg) else seg
         for seg in segments
     ]
 

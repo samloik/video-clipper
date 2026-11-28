@@ -155,6 +155,23 @@ class TestValidateSegments:
         with pytest.raises(ValueError, match="выходит за длительность"):
             validate_segments([Segment(1, 100)], duration=60)
 
+    def test_end_rounded_up_from_duration_is_allowed(self):
+        """Конец «весь ролик» считается из длительности и округляется до мс.
+
+        235.473503 с — реальная длина ролика; конец 235.474 выходит за неё на
+        0.0005 с, и допуск 1e-6 отвергал отрезок, построенный из этой же
+        длительности (отчёт: «Отрезок 00:00:00–00:03:55.474 выходит за
+        длительность видео (00:03:55.474)»).
+        """
+        validate_segments([Segment(0.0, 235.474)], duration=235.473503)
+
+    def test_every_millisecond_overrun_is_allowed(self):
+        validate_segments([Segment(0.0, 60.001)], duration=60.0)
+
+    def test_visible_overrun_is_rejected(self):
+        with pytest.raises(ValueError, match="выходит за длительность"):
+            validate_segments([Segment(0.0, 60.002)], duration=60.0)
+
     def test_overlap_rejected(self):
         with pytest.raises(ValueError, match="пересекаются"):
             validate_segments([Segment(1, 10), Segment(5, 12)])
@@ -286,6 +303,17 @@ class TestOpenEnd:
     def test_resolve_keeps_closed_segments(self):
         closed = Segment(1, 2)
         assert resolve_open_ends([closed], 100) == [closed]
+
+    def test_resolve_floors_the_end_to_a_whole_millisecond(self):
+        """Конец не может оказаться позже ролика из-за округления вверх."""
+        resolved = resolve_open_ends([parse_range_spec("0-*")], 235.473503)
+        assert resolved[0].end == 235.473
+
+    def test_resolved_end_survives_validation(self):
+        """Конец, посчитанный из длительности, проходит проверку этой же длительности."""
+        duration = 235.473503
+        resolved = resolve_open_ends([parse_range_spec("0-*")], duration)
+        validate_segments(resolved, duration=duration)
 
     def test_resolve_without_duration_is_an_error(self):
         with pytest.raises(ValueError, match="длительность"):

@@ -632,6 +632,11 @@ class TestSectionDuration:
         src = self._section_source(offset=11.0, length=17.2)
         assert src.absolute_duration == pytest.approx(28.2)
 
+    def test_absolute_duration_floors_to_a_whole_millisecond(self):
+        """11 + 17.2005 = 28.2005 → 28.200, иначе конец «до конца» уходит за ролик."""
+        src = self._section_source(offset=11.0, length=17.2005)
+        assert src.absolute_duration == 28.2
+
     def test_full_source_has_no_offset(self):
         src = self._section_source(offset=0.0, length=28.2)
         assert src.absolute_duration == pytest.approx(28.2)

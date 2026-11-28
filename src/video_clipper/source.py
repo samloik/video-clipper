@@ -16,7 +16,7 @@ from typing import Any, Callable, Iterable
 from .config import Config
 from .probe import MediaInfo, probe_media
 from .segments import Segment
-from .timecode import format_timecode
+from .timecode import floor_ms, format_timecode
 from .storage import find_cached_source, video_id_from_url
 
 log = logging.getLogger("video_clipper")
@@ -58,7 +58,7 @@ class Source:
         ``info.duration`` of a section download is the *section* length; «до конца»
         must resolve to the end of the original video, not of the fragment.
         """
-        return round(self.offset + self.info.duration, 3)
+        return floor_ms(self.offset + self.info.duration)
 
     def cleanup(self) -> None:
         """Remove the downloaded file and an empty cache directory."""

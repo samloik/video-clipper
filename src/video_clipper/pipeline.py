@@ -31,6 +31,7 @@ from .source import (
     shift_segments,
 )
 from .storage import sweep, touch
+from .timecode import floor_ms
 
 log = logging.getLogger("video_clipper")
 
@@ -92,7 +93,7 @@ def run_pipeline(args: Any, cfg: Config) -> list[ClipResult]:
             # No ranges given: the request is the entire video.
             if src.info.duration <= 0:
                 raise ValueError("не удалось определить длительность ролика")
-            segments = [Segment(0.0, round(src.info.duration, 3))]
+            segments = [Segment(0.0, floor_ms(src.info.duration))]
             log.info("Ролик целиком: %.1f с", src.info.duration)
             if not vertical and not fast:
                 out_path = out_dir / clip_filename(
