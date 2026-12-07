@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import math
+import queue
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -459,6 +461,7 @@ def _run_with_progress(
     """
     full = [cmd[0], "-nostats", "-progress", "pipe:1", *cmd[1:]]
     deadline = time.monotonic() + timeout if timeout else None
+    started = time.monotonic()
     with tempfile.TemporaryFile(mode="w+") as err:
         if cancel is not None and cancel.is_set():
             raise CutCancelled(f"остановлено до начала кодирования {seg.label}")
@@ -466,8 +469,29 @@ def _run_with_progress(
         if on_process is not None:
             on_process(proc)
         assert proc.stdout is not None
+
+        # Читаем stdout в отдельном потоке: иначе дедлайн проверяется только
+        # на пришедшей строке, и зависший ffmpeg живёт вечно.
+        lines: "queue.Queue[str | None]" = queue.Queue()
+
+        def pump() -> None:
+            try:
+                for raw_line in proc.stdout:  # type: ignore[union-attr]
+                    lines.put(raw_line)
+            finally:
+                lines.put(None)
+
+        reader = threading.Thread(target=pump, name="ffmpeg-progress", daemon=True)
+        reader.start()
+        done_seconds = 0.0
         try:
-            for line in proc.stdout:
+            while True:
+                try:
+                    line = lines.get(timeout=1.0)
+                except queue.Empty:
+                    line = ""
+                if line is None:
+                    break
                 if cancel is not None and cancel.is_set():
                     proc.kill()
                     proc.wait()
@@ -476,18 +500,26 @@ def _run_with_progress(
                 if line.startswith("out_time_us="):
                     raw = line.split("=", 1)[1]
                     if raw.isdigit():
-                        seconds = int(raw) / 1_000_000
+                        done_seconds = int(raw) / 1_000_000
                         progress(
                             "encode",
-                            min(1.0, seconds / max(seg.duration, 0.001)),
+                            min(1.0, done_seconds / max(seg.duration, 0.001)),
                             seg.label,
                         )
                 if deadline and time.monotonic() > deadline:
                     proc.kill()
                     proc.wait()
+                    elapsed = max(time.monotonic() - started, 1.0)
+                    fraction = min(1.0, done_seconds / max(seg.duration, 0.001))
+                    speed = done_seconds / elapsed
+                    if speed > 0.001:
+                        pace = (f"скорость кодирования {speed:.2f}× реального времени, "
+                                f"этот отрезок занял бы ~{seg.duration / speed / 60:.0f} мин")
+                    else:
+                        pace = "ffmpeg не отдал ни одного кадра — похоже, он завис"
                     raise CutError(
-                        f"ffmpeg не успел обработать {seg.label} за {timeout} с — отрезок слишком "
-                        f"длинный для этого режима, попробуй покороче или --fast"
+                        f"ffmpeg не успел обработать {seg.label} за {timeout} с: готово "
+                        f"{fraction * 100:.0f}%, {pace} — попробуй покороче или --fast"
                     )
         finally:
             proc.stdout.close()
@@ -562,7 +594,8 @@ def cut_segment(
             returncode, stderr = _run_with_progress(
                 cmd, seg, progress, timeout, cancel=cancel, on_process=on_process
             )
-        except CutCancelled:
+        except (CutCancelled, CutError):
+            # Битый .mp4 без moov atom не должен оставаться в output/
             _cleanup_partial()
             raise
     if returncode != 0:

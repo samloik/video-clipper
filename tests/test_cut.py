@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -39,6 +41,36 @@ def ten_seconds(tmp_path_factory) -> Path:
         check=True,
     )
     return path
+
+
+class TestTimeout:
+    """Зависший ffmpeg обязан упираться в дедлайн, а не жить вечно."""
+
+    def _slow_ffmpeg(self, tmp_path: Path) -> Path:
+        script = tmp_path / "slow_ffmpeg"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, sys, time\n"
+            "pathlib.Path(sys.argv[-1]).write_bytes(b'partial')\n"
+            "time.sleep(30)\n"
+        )
+        script.chmod(0o755)
+        return script
+
+    def test_stalled_encoder_times_out_and_leaves_no_partial_file(self, tmp_path, ten_seconds):
+        script = self._slow_ffmpeg(tmp_path)
+        out = tmp_path / "cut.mp4"
+        started = time.monotonic()
+        with pytest.raises(CutError) as exc:
+            cut_segment(
+                ten_seconds, out, Segment(0.0, 60.0), fast=False,
+                ffmpeg_path=str(script), progress=lambda *args: None, timeout=1.0,
+            )
+        elapsed = time.monotonic() - started
+        assert elapsed < 6, f"дедлайн не сработал: {elapsed:.1f} с"
+        message = str(exc.value)
+        assert "не успел обработать" in message and "готово 0%" in message, message
+        assert not out.exists(), "битый файл остался в output/"
 
 
 class TestCommand:
