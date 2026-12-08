@@ -13,3 +13,4 @@ history.jsonl
 vertical.json
 cookies*.txt
 .pytest_cache/
+jobs.json
