@@ -674,6 +674,20 @@ class TestDownload:
         assert calls["ranges"] == limit + 1, "ровно один повторный раунд"
         assert src.path == sample_video
 
+    def test_ffmpeg_403_moves_to_the_next_client(self):
+        """403 на CDN — отказ выдачи, а не повод оборвать перебор клиентов."""
+        def extractor(url, opts):
+            client = (opts.get("extractor_args") or {}).get("youtube", {}).get("player_client")
+            if client == ["android_vr"]:
+                raise RuntimeError("ERROR: ffmpeg exited with code 1")
+            raise RuntimeError("ERROR: [youtube] X: Requested format is not available")
+
+        with pytest.raises(SectionRefused) as err:
+            _extract_with_clients("https://youtu.be/x", {}, extractor)
+        text = str(err.value)
+        assert "android_vr — CDN не отдал файл" in text, text
+        assert "mweb — формат недоступен" in text, text
+
     def test_refusal_reasons_name_the_clients(self):
         """Причина должна называть клиентов, а не заканчиваться «ffmpeg exited with code 1»."""
         def extractor(url, opts):

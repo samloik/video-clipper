@@ -34,8 +34,13 @@ class SectionRefused(SourceError):
     def __init__(self, reasons: list[tuple[str, str]], last: BaseException | None = None):
         self.reasons = reasons
         self.last = last
+        grouped: dict[str, list[str]] = {}
+        for client, reason in reasons:
+            bucket = grouped.setdefault(client or "клиент по умолчанию", [])
+            if reason not in bucket:
+                bucket.append(reason)
         summary = "; ".join(
-            f"{client or 'клиент по умолчанию'} — {reason}" for client, reason in reasons[:4]
+            f"{client} — {', '.join(items)}" for client, items in grouped.items()
         )
         super().__init__(summary or "клиент не отдал участок")
 
@@ -657,6 +662,13 @@ def _download(
         except SectionRefused as exc:
             if not sections:
                 raise
+            if duration <= 0:
+                raise SourceError(
+                    f"Не удалось взять только участки ({exc}), а длительность ролика "
+                    f"неизвестна.\n\nПолную загрузку наугад не начинаю: при таком "
+                    f"ограничении она тоже не пройдёт, а качать придётся десятки-сотни "
+                    f"мегабайт. Повтори запрос через 10–15 минут."
+                ) from exc
             if _is_auth_error(exc):
                 # A bot-check will fail the full download too, and a long video
                 # means hundreds of megabytes before the error — stop right here.
@@ -889,10 +901,14 @@ def _extract_with_clients(
                     _add_reason(reasons, client, "формат недоступен")
                     continue
                 if not _is_auth_error(exc):
-                    # 403 на CDN приходит как «ffmpeg exited with code 1» — это отказ
-                    # выдачи, а не поломка участка: он тоже годится в список причин.
+                    # 403 на CDN приходит как «ffmpeg exited with code 1». Это отказ
+                    # выдачи, а не повод сдаваться: следующий клиент может отдать
+                    # файл, а все причины нужно назвать в итоговом сообщении.
                     if _is_refusal(exc):
                         _add_reason(reasons, client, _short_reason(exc))
+                        log.info("Клиент %s не отдал участок (%s) — пробую следующий",
+                                 client or "по умолчанию", _short_reason(exc))
+                        continue
                     raise
                 challenged = True
                 _add_reason(reasons, client, "бот-чек")
@@ -935,7 +951,7 @@ def _short_reason(exc: BaseException) -> str:
     if "403" in text or "forbidden" in text or "access denied" in text:
         return "403 на CDN"
     if "exited with code 1" in text:
-        return "ffmpeg упал"
+        return "CDN не отдал файл (ffmpeg code 1)"
     return str(exc).splitlines()[-1][:60]
 
 
