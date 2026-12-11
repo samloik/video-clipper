@@ -343,6 +343,15 @@ def prepare_source(
 
 
 SECTION_COVERAGE = 0.4
+# Потолок высоты для секционной загрузки: участок нужен для клипа, а не для архива.
+SECTION_MAX_HEIGHT = 360
+# Участок режется из одного прогрессивного файла, поэтому клиенты с адаптивными
+# форматами (visionos) тут бесполезны: у них нет itag 18, и запрос «b[height<=360]»
+# падает, а «любой» тянет 1080p. Замер 12.12.2026: android_vr и mweb отдают только
+# прогрессив 360p, web_embedded — полный набор, включая 360p.
+# android_vr стоит последним: без GVS PO Token его CDN отвечает 403 «access denied»
+# и ffmpeg падает с «exited with code 1» — проверено 12.12.2026 на живом ролике.
+SECTION_CLIENTS = ("mweb", "web_embedded", "android_vr")
 
 _DOWNLOAD_LOCKS: dict[str, threading.Lock] = {}
 _DOWNLOAD_LOCKS_GUARD = threading.Lock()
@@ -587,7 +596,14 @@ def _download(
         # Для участков yt-dlp режет один файл: склейка «видео+звук» тут невозможна,
         # иначе «Requested format is not available». Поэтому просим одиночный
         # прогрессивный поток, ближайший к нужной высоте.
-        opts["format"] = f"b[height<={height}]/b"
+        # Для участка 720p и выше — лишние минуты: замер 12.12.2026 дал 1080p VP9,
+        # 93 кбит/с и 18 минут на 447 с, причём файл оборвался на 167 с. Прогрессивный
+        # 360p читается на порядок быстрее и для нарезки/превью его достаточно; выше
+        # поднимаемся только если 360 у клиента нет.
+        section_height = min(height, SECTION_MAX_HEIGHT)
+        opts["format"] = (
+            f"b[height<={section_height}]/b[height<=480]/b[height<=720]"
+        )
         opts.pop("merge_output_format", None)
         opts["download_ranges"] = _build_download_ranges(segments)
         opts["force_keyframes_at_cuts"] = True
@@ -601,7 +617,9 @@ def _download(
     log.info("Скачивание %s (макс. %sp)", url, height)
     try:
         try:
-            info, opts = _extract_with_clients(url, opts, extract)
+            info, opts = _extract_with_clients(
+                url, opts, extract, clients=SECTION_CLIENTS if sections else None
+            )
         except Exception as exc:
             if not sections:
                 raise
@@ -711,18 +729,21 @@ def _without_cookies(opts: dict[str, Any]) -> dict[str, Any]:
 
 
 def _extract_with_clients(
-    url: str, opts: dict[str, Any], extract: Callable[[str, dict[str, Any]], dict[str, Any]]
+    url: str,
+    opts: dict[str, Any],
+    extract: Callable[[str, dict[str, Any]], dict[str, Any]],
+    clients: tuple[str, ...] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run the request, then retry with other player clients when challenged.
 
     A bot-check depends on the client YouTube thinks we are, so the same request
-    done as ``android`` or ``tv_embedded`` often goes through where ``web`` does
+    done as ``visionos`` or ``web_embedded`` often goes through where ``web`` does
     not. Only authentication errors are retried — anything else is a real error.
     """
-    # Измерено на этой сети (11.12.2026, ролик в бот-чеке): tv_embedded — единственный,
-    # кто и отдаёт все форматы, и реально скачивает файл; android_vr отвечает за 4 с,
-    # но его CDN-ссылка на скачивании даёт 403; mweb требует JS-решателя и отдаёт
-    # только прогрессив 360p. Порядок = вероятность успеха.
+    # Измерено 12.12.2026 на этой сети (yt-dlp 2026.12.06): visionos отвечает за 5 с и
+    # отдаёт полный набор форматов, android_vr за 4 с даёт прогрессив 360p, mweb/web_embedded
+    # медленнее и уже. Мёртвые имена отсекает supported_clients(), иначе попытка тратится
+    # на клиента, которого в текущем yt-dlp нет, а лог называет его «попробованным».
     #
     # Cookies — последний аргумент, а не первый: с этим файлом YouTube отвечал
     # «Sign in to confirm you're not a bot» на всех клиентах, а без него те же
@@ -736,10 +757,13 @@ def _extract_with_clients(
     else:
         ladders.append((opts, ""))
 
+    ladder_clients = tuple(clients) if clients else (
+        supported_clients() if _is_youtube(url) else ()
+    )
     attempts: list[tuple[dict[str, Any], str, str]] = []  # (опции, метка, клиент)
     for ladder, label in ladders:
         if _is_youtube(url):
-            for client in YT_CLIENTS:
+            for client in ladder_clients:
                 # mweb отдаёт только прогрессивный 360p (itag 18): просить у него
                 # «до 720p» бессмысленно — сначала заявленный формат, потом лучший из
                 # доступных у этого же клиента
@@ -808,9 +832,30 @@ def is_bot_check(exc: BaseException | str) -> bool:
 
 
 # Clients that answered on this network; order matters — first one that works wins.
-# tv_embedded — полный набор форматов и рабочее скачивание; android_vr отвечает
-# быстро, но CDN отдаёт 403 на его ссылке; mweb/web требуют JS-решателя.
-YT_CLIENTS = ("tv_embedded", "android_vr", "mweb", "ios", "tv", "android")
+# Замер 12.12.2026 (yt-dlp 2026.12.06, прокси, анонимно): visionos — 5.3 с, 48 форматов,
+# CDN 206; android_vr — 3.7 с, только прогрессив 360p; web_embedded — 16 с, 1080p;
+# tv_samsung — 15 с, 1080p; mweb — 17 с, 360p. `tv_embedded` из этого списка убран:
+# в 2026.12.06 такого клиента нет, yt-dlp писал «Skipping unsupported client», а лог
+# приложения врал, будто клиент пытался.
+# android_vr — последним: он отвечает быстро, но без GVS PO Token CDN отдаёт 403.
+YT_CLIENTS = ("visionos", "web_embedded", "tv_samsung", "mweb", "android_vr")
+
+
+def supported_clients() -> tuple[str, ...]:
+    """Живые клиенты из YT_CLIENTS: yt-dlp переименовывает их между версиями.
+
+    Проверка по INNERTUBE_CLIENTS не даёт тратить попытку на мёртвое имя и не
+    позволяет логу назвать клиентом то, что даже не вызывалось.
+    """
+    try:
+        from yt_dlp.extractor.youtube._base import INNERTUBE_CLIENTS
+    except Exception:  # noqa: BLE001 - приватный модуль, раскладка может смениться
+        return YT_CLIENTS
+    alive = tuple(client for client in YT_CLIENTS if client in INNERTUBE_CLIENTS)
+    dropped = [client for client in YT_CLIENTS if client not in INNERTUBE_CLIENTS]
+    if dropped:
+        log.warning("Клиенты yt-dlp больше не поддерживаются: %s", ", ".join(dropped))
+    return alive or YT_CLIENTS
 
 
 def cookies_path(cfg: Config) -> Path | None:

@@ -454,11 +454,12 @@ def _stream_info_locked(source: str, cfg: Config) -> tuple[str, dict]:
         "fragment_retries": 0,
     }
     # Один клиент за попытку. Перебор клиентов подряд злит YouTube: каждый лишний
-    # запрос повышает шанс бот-чека. mweb — единственный, который на этой сети
-    # не получает ни бот-чек, ни «page needs to be reloaded»; android — запасной.
+    # запрос повышает шанс бот-чека. mweb отвечает прогрессивным 360p; запасной —
+    # android_vr (замер 12.12.2026: 3.7 с против «Requested format is not available»
+    # у android на том же ролике).
     info: dict = {}
     last_error: Exception | None = None
-    for index, client in enumerate(("mweb", "android")):
+    for index, client in enumerate(("mweb", "android_vr")):
         # У части клиентов нет форматов ниже 480p — тогда просим «лучший доступный»,
         # иначе yt-dlp отвечает «Requested format is not available» и кадра нет
         for fmt in (STREAM_FORMAT, None):

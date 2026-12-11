@@ -12,6 +12,7 @@ import pytest
 from video_clipper.config import load_config
 from video_clipper.segments import Segment, is_open_end, parse_range_spec
 from video_clipper.source import (
+    SECTION_CLIENTS,
     YT_CLIENTS,
     resolve_open_ends_after_download,
     resolve_open_ends_for_source,
@@ -169,8 +170,8 @@ class TestChallengeCooldown:
 
 
 class TestClientFallback:
-    def test_tv_embedded_is_tried_first(self):
-        """На этой сети tv_embedded — единственный, кто и форматы даёт, и скачивает."""
+    def test_visionos_is_tried_first(self):
+        """Замер 12.12.2026: visionos отвечает за 5 с, 48 форматов и отдаёт байты с CDN."""
         calls = []
 
         def extractor(url, opts):
@@ -182,8 +183,8 @@ class TestClientFallback:
             "https://www.youtube.com/watch?v=x", {"quiet": True}, extractor
         )
         assert info["title"] == "ок"
-        assert calls == [["tv_embedded"]], calls
-        assert used["extractor_args"]["youtube"]["player_client"] == ["tv_embedded"]
+        assert calls == [["visionos"]], calls
+        assert used["extractor_args"]["youtube"]["player_client"] == ["visionos"]
 
     def test_challenge_moves_to_the_next_client(self):
         calls = []
@@ -191,13 +192,13 @@ class TestClientFallback:
         def extractor(url, opts):
             client = (opts.get("extractor_args") or {}).get("youtube", {}).get("player_client")
             calls.append(client)
-            if client in (["tv_embedded"], ["android_vr"]):
+            if client in (["visionos"], ["web_embedded"]):
                 raise RuntimeError("The page needs to be reloaded.")
             return {"title": "ок"}
 
         info, used = _extract_with_clients("https://youtu.be/x", {}, extractor)
         assert info["title"] == "ок"
-        assert calls == [["tv_embedded"], ["android_vr"], ["mweb"]], "следующий клиент по порядку"
+        assert calls == [["visionos"], ["web_embedded"], ["tv_samsung"]], "следующий клиент по порядку"
 
     def test_missing_format_falls_back_to_the_best_available(self):
         """mweb отдаёт только 360p: «до 720p» у него нет — берём что есть."""
@@ -214,8 +215,22 @@ class TestClientFallback:
             "https://youtu.be/x", {"format": "bv*[height<=720]+ba/b"}, extractor
         )
         assert info["title"] == "360p"
-        assert calls[0] == (["tv_embedded"], "bv*[height<=720]+ba/b")
-        assert calls[1] == (["tv_embedded"], None), "второй заход — тот же клиент без формата"
+        assert calls[0] == (["visionos"], "bv*[height<=720]+ba/b")
+        assert calls[1] == (["visionos"], None), "второй заход — тот же клиент без формата"
+
+    def test_client_that_yt_dlp_dropped_is_not_tried(self, monkeypatch):
+        """Имя, которого нет в текущем yt-dlp, не тратит попытку и не попадает в лог."""
+        from video_clipper import source as source_module
+
+        monkeypatch.setattr(source_module, "YT_CLIENTS", ("definitely_not_a_client", "visionos"))
+        calls = []
+
+        def extractor(url, opts):
+            calls.append((opts.get("extractor_args") or {}).get("youtube", {}).get("player_client"))
+            return {"title": "ок"}
+
+        source_module._extract_with_clients("https://youtu.be/x", {}, extractor)
+        assert calls == [["visionos"]], calls
 
     def test_other_errors_are_not_retried(self):
         calls = []
@@ -455,6 +470,35 @@ class TestDownload:
         # 10 s out of 600 s coverage → only sections are fetched
         assert "download_ranges" in download_opts
 
+    def test_section_download_asks_for_a_small_progressive_stream(self, tmp_path, sample_video, monkeypatch):
+        """Участок не должен тянуть 1080p: 18 минут на 447 с вместо секунд (замер 12.12.2026)."""
+        import video_clipper.source as source_module
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("окно не в этом тесте")
+
+        monkeypatch.setattr(source_module, "download_window", boom)
+        cfg, _ = self._cfg_with_cookies(tmp_path)
+        seen: list[dict] = []
+
+        def fake_downloader(url, opts):
+            seen.append(opts)
+            if opts.get("skip_download"):
+                return {"duration": 600, "title": "Sample"}
+            return {"title": "Sample", "requested_downloads": [{"filepath": str(sample_video)}]}
+
+        prepare_source("https://youtu.be/xyz", cfg, segments=[(10, 20)], downloader=fake_downloader)
+        section = [o for o in seen if o.get("download_ranges")][0]
+        assert section["format"].startswith("b[height<=360]"), section["format"]
+        assert "merge_output_format" not in section
+        # У visionos нет прогрессивного потока: на участке он приводит к «любому» 1080p.
+        clients = [
+            ((o.get("extractor_args") or {}).get("youtube") or {}).get("player_client")
+            for o in seen if o.get("download_ranges")
+        ]
+        assert clients and all(c and c[0] in ("android_vr", "mweb", "web_embedded")
+                               for c in clients), clients
+
     def test_cookies_are_tried_when_anonymous_is_challenged(self, tmp_path, sample_video):
         cfg, cookies = self._cfg_with_cookies(tmp_path)
         seen: list[dict] = []
@@ -552,8 +596,14 @@ class TestDownload:
         downloads = [o for o in calls if not o.get("skip_download")]
         assert len(downloads) == 1, "вторая заявка должна дождаться первой загрузки"
 
-    def test_section_auth_error_does_not_fall_back_to_full_download(self, sample_video, tmp_path):
+    def test_section_auth_error_does_not_fall_back_to_full_download(self, sample_video, tmp_path, monkeypatch):
         """A bot-check on the section must not start a multi-hundred-MB download."""
+        import video_clipper.source as source_module
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("сеть в юнит-тесте не нужна")
+
+        monkeypatch.setattr(source_module, "download_window", boom)
         attempts = []
 
         def downloader(url, opts):
@@ -568,8 +618,9 @@ class TestDownload:
         downloads = [opts for opts in attempts if not opts.get("skip_download")]
         assert downloads, "секционная попытка должна была состояться"
         assert all("download_ranges" in opts for opts in downloads), "полной загрузки быть не должно"
-        # на клиента два захода (с форматом и без), плюс один заход по умолчанию
-        assert len(downloads) == len(YT_CLIENTS) * 2 + 1, "каждый клиент пробуется по разу"
+        # на клиента два захода (с форматом и без), плюс один заход по умолчанию;
+        # участок перебирает SECTION_CLIENTS, у них есть прогрессивный поток
+        assert len(downloads) == len(SECTION_CLIENTS) * 2 + 1, "каждый клиент пробуется по разу"
 
     def test_download_reports_progress(self, sample_video, tmp_path):
         events: list[tuple[str, float | None, str]] = []
