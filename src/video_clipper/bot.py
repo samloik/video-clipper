@@ -584,8 +584,8 @@ def clip_for_bot(
     "без перекодирования" button would have to download everything again.
     """
     from .cut import cut_segment, pick_vertical_size, vertical_name
-    from .segments import clip_filename, validate_segments
-    from .source import prepare_source, shift_segments
+    from .segments import clip_filename
+    from .source import prepare_source, shift_segments, validate_against_source
 
     src = prepare_source(
         source,
@@ -602,7 +602,7 @@ def clip_for_bot(
             raise ValueError("не удалось определить длительность ролика")
         segments = [Segment(0.0, floor_ms(src.info.duration))]
     shifted = shift_segments(segments, src.offset)
-    validate_segments(shifted, duration=src.info.duration or None)
+    validate_against_source(shifted, src)
 
     out_dir = Path(cfg.output_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)

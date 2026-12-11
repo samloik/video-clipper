@@ -60,7 +60,7 @@ from .segments import (
     resolve_open_ends,
     validate_segments,
 )
-from .source import is_bot_check, is_url
+from .source import is_bot_check, is_url, validate_against_source
 
 log = logging.getLogger("video_clipper")
 STARTED_AT = time.time()
@@ -2494,7 +2494,7 @@ def default_clipper(
         segments = resolve_open_ends_after_download(segments, src)
         original_segments = segments
         segments = shift_segments(segments, src.offset)
-        validate_segments(segments, duration=src.info.duration or None)
+        validate_against_source(segments, src)
         out_dir = Path(cfg.output_dir).expanduser()
         out_dir.mkdir(parents=True, exist_ok=True)
         results = []

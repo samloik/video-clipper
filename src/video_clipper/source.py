@@ -345,6 +345,8 @@ def prepare_source(
 SECTION_COVERAGE = 0.4
 # Потолок высоты для секционной загрузки: участок нужен для клипа, а не для архива.
 SECTION_MAX_HEIGHT = 360
+# Насколько участок может быть короче запроса, прежде чем это обрыв загрузки.
+SECTION_SHORTFALL = 1.5
 # Участок режется из одного прогрессивного файла, поэтому клиенты с адаптивными
 # форматами (visionos) тут бесполезны: у них нет itag 18, и запрос «b[height<=360]»
 # падает, а «любой» тянет 1080p. Замер 12.12.2026: android_vr и mweb отдают только
@@ -435,6 +437,26 @@ def resolve_open_ends_for_source(
     else:
         duration = probe_media(str(Path(source).expanduser()), cfg.ffprobe_path).duration
     return resolve_open_ends(segments, duration)
+
+
+def validate_against_source(segments: list[Segment], src: "Source") -> None:
+    """Проверить отрезки по скачанному источнику — с причиной, которая не врёт.
+
+    Для секции ``src.info.duration`` — длина фрагмента, а не видео, и старое
+    сообщение «выходит за длительность видео (00:02:47)» называло длиной ролика
+    кусок, которого не хватило. Такую ошибку надо читать как обрыв загрузки.
+    """
+    from .segments import format_timecode, validate_segments
+
+    try:
+        validate_segments(segments, duration=src.info.duration or None)
+    except ValueError as exc:
+        if getattr(src, "kind", "") == "section":
+            raise ValueError(
+                f"Скачанный участок короче запроса ({format_timecode(src.info.duration)}) — "
+                f"повтори запрос"
+            ) from exc
+        raise
 
 
 def shift_segments(segments: list[Segment], offset: float) -> list[Segment]:
@@ -683,11 +705,26 @@ def _download(
         raise SourceError(f"yt-dlp не вернул путь к файлу для {url}")
 
     offset = min((s for s, _ in segments), default=0.0) if sections else 0.0
+    probed = probe_media(str(path), cfg.ffprobe_path)
+    if sections and len(segments) == 1:
+        # yt-dlp считает загрузку успешной, даже когда CDN оборвал поток: 12.12.2026
+        # участок 0–447 с пришёл файлом на 167 с, и приложение выдало это за готовый
+        # ролик, а пользователь получил «выходит за длительность видео (2:47)».
+        # Файл без моvo/cues здесь не поймать — контейнер валиден, длина врёт.
+        start, end = segments[0]
+        if not math.isinf(end):
+            expected = end - start
+            if probed.duration > 0 and probed.duration < expected - SECTION_SHORTFALL:
+                path.unlink(missing_ok=True)
+                raise SourceError(
+                    f"Участок скачался не полностью: {probed.duration:.0f} с из "
+                    f"{expected:.0f} — повтори запрос"
+                )
     return Source(
         path=path,
         title=str(info.get("title") or path.stem),
         is_temporary=True if sections else not keep_source,
-        info=probe_media(str(path), cfg.ffprobe_path),
+        info=probed,
         url=url,
         offset=offset,
         kind="section" if sections else "full",

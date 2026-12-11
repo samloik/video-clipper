@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from video_clipper.config import load_config
+from video_clipper.probe import MediaInfo
 from video_clipper.segments import Segment, is_open_end, parse_range_spec
 from video_clipper.source import (
     SECTION_CLIENTS,
@@ -23,6 +24,7 @@ from video_clipper.source import (
     explain_error,
     is_url,
     prepare_source,
+    validate_against_source,
 )
 
 def _clean_config(**overrides):
@@ -621,6 +623,42 @@ class TestDownload:
         # на клиента два захода (с форматом и без), плюс один заход по умолчанию;
         # участок перебирает SECTION_CLIENTS, у них есть прогрессивный поток
         assert len(downloads) == len(SECTION_CLIENTS) * 2 + 1, "каждый клиент пробуется по разу"
+
+    def test_short_section_is_an_error_not_a_clip(self, tmp_path, sample_video, monkeypatch):
+        """Обрыв на CDN: 167 с из 447 — это ошибка, а не готовый клип."""
+        import shutil
+
+        import video_clipper.source as source_module
+
+        def no_window(*args, **kwargs):
+            raise RuntimeError("окно не в этом тесте")
+
+        monkeypatch.setattr(source_module, "download_window", no_window)
+        cfg = _clean_config().with_overrides(cache_dir=tmp_path / "cache", use_sections=True)
+        short = tmp_path / "short.mp4"
+        shutil.copy(sample_video, short)  # 10 с при запросе 25 с
+
+        def downloader(url, opts):
+            if opts.get("skip_download"):
+                return {"duration": 600}
+            return {"requested_downloads": [{"filepath": str(short)}]}
+
+        with pytest.raises(SourceError, match="не полностью") as err:
+            prepare_source("https://youtu.be/x", cfg, segments=[(0, 25)], downloader=downloader)
+        assert "10" in str(err.value) and "25" in str(err.value), str(err.value)
+        assert not short.exists(), "обрезанный файл не должен оставаться в кэше"
+
+    def test_section_validation_names_the_shortfall(self, sample_video):
+        """Сообщение про длительность видео не должно называть ею длину фрагмента."""
+        src = Source(
+            path=sample_video, title="x", is_temporary=True,
+            info=MediaInfo(duration=167.389, has_video=True, has_audio=True),
+            offset=0.0, kind="section",
+        )
+        with pytest.raises(ValueError) as err:
+            validate_against_source([Segment(0.0, 447.0)], src)
+        assert "короче запроса" in str(err.value), str(err.value)
+        assert "длительность видео" not in str(err.value)
 
     def test_download_reports_progress(self, sample_video, tmp_path):
         events: list[tuple[str, float | None, str]] = []
