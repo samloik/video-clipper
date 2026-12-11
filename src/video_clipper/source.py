@@ -109,6 +109,11 @@ def _base_opts(
         "noplaylist": True,
         "retries": 3,
         "socket_timeout": 30,
+        # n/sig-задачу YouTube решает JS-решатель yt-dlp; встроенный устаревает
+        # вместе с плеером и падает («addOnDisposeCallback is not a function»),
+        # после чего web/mweb молча остаются без форматов. Свежий решатель
+        # тянется с GitHub один раз и кэшируется рядом с yt-dlp.
+        "remote_components": ["ejs:github"],
     }
     if cfg.proxy:
         opts["proxy"] = cfg.proxy
@@ -698,6 +703,13 @@ def _is_youtube(url: str) -> bool:
     return "youtube.com" in url or "youtu.be" in url
 
 
+def _without_cookies(opts: dict[str, Any]) -> dict[str, Any]:
+    """Copy of the options with the cookie file removed."""
+    variant = dict(opts)
+    variant.pop("cookiefile", None)
+    return variant
+
+
 def _extract_with_clients(
     url: str, opts: dict[str, Any], extract: Callable[[str, dict[str, Any]], dict[str, Any]]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -707,51 +719,65 @@ def _extract_with_clients(
     done as ``android`` or ``tv_embedded`` often goes through where ``web`` does
     not. Only authentication errors are retried — anything else is a real error.
     """
-    # Измерено на этой сети (см. матрицу клиентов в тестах): mweb отдаёт
-    # метаданные и участки, тогда как android получает бот-чек, а tv_embedded,
-    # web и default — «The page needs to be reloaded». Порядок = вероятность успеха.
-    attempts: list[dict[str, Any]] = []
+    # Измерено на этой сети (11.12.2026, ролик в бот-чеке): tv_embedded — единственный,
+    # кто и отдаёт все форматы, и реально скачивает файл; android_vr отвечает за 4 с,
+    # но его CDN-ссылка на скачивании даёт 403; mweb требует JS-решателя и отдаёт
+    # только прогрессив 360p. Порядок = вероятность успеха.
+    #
+    # Cookies — последний аргумент, а не первый: с этим файлом YouTube отвечал
+    # «Sign in to confirm you're not a bot» на всех клиентах, а без него те же
+    # клиенты работали сразу. Поэтому сначала идёт анонимная лестница, и только
+    # если она провалилась — та же лестница с cookies (нужны age-gate и приватным).
+    ladders: list[tuple[dict[str, Any], str]] = []
     if _is_youtube(url):
-        for client in YT_CLIENTS:
-            # mweb отдаёт только прогрессивный 360p (itag 18): просить у него
-            # «до 720p» бессмысленно — сначала заявленный формат, потом лучший из
-            # доступных у этого же клиента
-            for requested in (opts.get("format"), None):
-                variant = dict(opts)
-                if requested is None:
-                    variant.pop("format", None)
-                args = dict(variant.get("extractor_args") or {})
-                args["youtube"] = {"player_client": [client]}
-                variant["extractor_args"] = args
-                if variant not in attempts:
-                    attempts.append(variant)
-    attempts.append(opts)
+        if opts.get("cookiefile"):
+            ladders.append((_without_cookies(opts), "без cookies"))
+        ladders.append((opts, "с cookies" if opts.get("cookiefile") else ""))
+    else:
+        ladders.append((opts, ""))
+
+    attempts: list[tuple[dict[str, Any], str, str]] = []  # (опции, метка, клиент)
+    for ladder, label in ladders:
+        if _is_youtube(url):
+            for client in YT_CLIENTS:
+                # mweb отдаёт только прогрессивный 360p (itag 18): просить у него
+                # «до 720p» бессмысленно — сначала заявленный формат, потом лучший из
+                # доступных у этого же клиента
+                for requested in (ladder.get("format"), None):
+                    variant = dict(ladder)
+                    if requested is None:
+                        variant.pop("format", None)
+                    args = dict(variant.get("extractor_args") or {})
+                    args["youtube"] = {"player_client": [client]}
+                    variant["extractor_args"] = args
+                    if all(variant != seen for seen, _, _ in attempts):
+                        attempts.append((variant, label, client))
+        else:
+            attempts.append((ladder, label, ""))
+    if not any(variant == opts for variant, _, _ in attempts):
+        attempts.append((opts, "по умолчанию", ""))
 
     last: Exception | None = None
-    for variant in attempts:
+    for variant, label, client in attempts:
         try:
             return extract(url, variant), variant
         except Exception as exc:
             last = exc
+            suffix = f", {label}" if label else ""
             if _is_format_error(exc):
-                log.info("Формат недоступен у клиента %s — прошу лучший доступный",
-                         _client_of(variant))
+                log.info("Формат недоступен у клиента %s%s — прошу лучший доступный",
+                         client or "по умолчанию", suffix)
                 continue
             if not _is_auth_error(exc):
                 raise
-            client = (variant.get("extractor_args") or {}).get("youtube", {}).get("player_client")
-            log.info("Бот-чек (клиент %s) — пробую другой клиент", client or "по умолчанию")
+            log.info("Бот-чек (клиент %s%s) — пробую другой клиент",
+                     client or "по умолчанию", suffix)
     assert last is not None
     raise last
 
 
 def _is_format_error(exc: BaseException) -> bool:
     return "requested format is not available" in str(exc).lower()
-
-
-def _client_of(opts: dict[str, Any]) -> str:
-    args = (opts.get("extractor_args") or {}).get("youtube") or {}
-    return ",".join(args.get("player_client") or []) or "по умолчанию"
 
 
 def _ytdlp_extract(url: str, opts: dict[str, Any]) -> dict[str, Any]:
@@ -782,7 +808,9 @@ def is_bot_check(exc: BaseException | str) -> bool:
 
 
 # Clients that answered on this network; order matters — first one that works wins.
-YT_CLIENTS = ("mweb", "android_vr", "ios", "tv", "android")
+# tv_embedded — полный набор форматов и рабочее скачивание; android_vr отвечает
+# быстро, но CDN отдаёт 403 на его ссылке; mweb/web требуют JS-решателя.
+YT_CLIENTS = ("tv_embedded", "android_vr", "mweb", "ios", "tv", "android")
 
 
 def cookies_path(cfg: Config) -> Path | None:
@@ -830,9 +858,10 @@ def explain_error(exc: Exception, cfg: Config) -> str:
             f"(«Get cookies.txt LOCALLY»)."
         )
     return (
-        f"{message}\n\nДело не в cookies: файл свежий (обновлён {age_days:.1f} дн. назад). "
-        f"YouTube выборочно требует подтверждение для этого IP — повтори запрос через "
-        f"10–15 минут, обычно проходит."
+        f"{message}\n\nПробовал и без cookies, и с файлом — YouTube отказывает обоим. "
+        f"Файл обновлён {age_days:.1f} дн. назад, но сессия могла быть отозвана: "
+        f"перевыгрузи его («Get cookies.txt LOCALLY») или удали, чтобы работать анонимно. "
+        f"Если не помогло — повтори через 10–15 минут: ограничение бывает привязано к IP."
     )
 
 

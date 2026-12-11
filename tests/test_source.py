@@ -169,8 +169,8 @@ class TestChallengeCooldown:
 
 
 class TestClientFallback:
-    def test_mweb_is_tried_first(self):
-        """На этой сети только mweb не получает бот-чек и «page needs to be reloaded»."""
+    def test_tv_embedded_is_tried_first(self):
+        """На этой сети tv_embedded — единственный, кто и форматы даёт, и скачивает."""
         calls = []
 
         def extractor(url, opts):
@@ -182,8 +182,8 @@ class TestClientFallback:
             "https://www.youtube.com/watch?v=x", {"quiet": True}, extractor
         )
         assert info["title"] == "ок"
-        assert calls == [["mweb"]], calls
-        assert used["extractor_args"]["youtube"]["player_client"] == ["mweb"]
+        assert calls == [["tv_embedded"]], calls
+        assert used["extractor_args"]["youtube"]["player_client"] == ["tv_embedded"]
 
     def test_challenge_moves_to_the_next_client(self):
         calls = []
@@ -191,13 +191,13 @@ class TestClientFallback:
         def extractor(url, opts):
             client = (opts.get("extractor_args") or {}).get("youtube", {}).get("player_client")
             calls.append(client)
-            if client in (["mweb"], ["android_vr"]):
+            if client in (["tv_embedded"], ["android_vr"]):
                 raise RuntimeError("The page needs to be reloaded.")
             return {"title": "ок"}
 
         info, used = _extract_with_clients("https://youtu.be/x", {}, extractor)
         assert info["title"] == "ок"
-        assert calls == [["mweb"], ["android_vr"], ["ios"]], "следующий клиент по порядку"
+        assert calls == [["tv_embedded"], ["android_vr"], ["mweb"]], "следующий клиент по порядку"
 
     def test_missing_format_falls_back_to_the_best_available(self):
         """mweb отдаёт только 360p: «до 720p» у него нет — берём что есть."""
@@ -214,8 +214,8 @@ class TestClientFallback:
             "https://youtu.be/x", {"format": "bv*[height<=720]+ba/b"}, extractor
         )
         assert info["title"] == "360p"
-        assert calls[0] == (["mweb"], "bv*[height<=720]+ba/b")
-        assert calls[1] == (["mweb"], None), "второй заход — тот же клиент без формата"
+        assert calls[0] == (["tv_embedded"], "bv*[height<=720]+ba/b")
+        assert calls[1] == (["tv_embedded"], None), "второй заход — тот же клиент без формата"
 
     def test_other_errors_are_not_retried(self):
         calls = []
@@ -239,6 +239,44 @@ class TestClientFallback:
             _extract_with_clients("https://vimeo.com/1", {}, extractor)
         assert len(calls) == 1
 
+    def test_anonymous_is_tried_before_the_cookie_file(self):
+        """Cookies — запасной вариант: с ними YouTube отвечал бот-чеком на всех клиентах."""
+        seen = []
+
+        def extractor(url, opts):
+            seen.append(dict(opts))
+            return {"title": "анонимно", "duration": 10}
+
+        opts = {"quiet": True, "cookiefile": "/tmp/c.txt"}
+        info, used = _extract_with_clients("https://youtu.be/x", opts, extractor)
+        assert info["title"] == "анонимно"
+        assert "cookiefile" not in seen[0], "первый заход должен быть без cookies"
+        assert "cookiefile" not in used
+
+    def test_cookies_after_anonymous_ladder_fails(self):
+        seen = []
+
+        def extractor(url, opts):
+            client = (opts.get("extractor_args") or {}).get("youtube", {}).get("player_client")
+            seen.append((client, opts.get("cookiefile")))
+            if "cookiefile" not in opts:
+                raise RuntimeError("Sign in to confirm you're not a bot")
+            return {"title": "с cookies", "duration": 10}
+
+        info, _ = _extract_with_clients(
+            "https://youtu.be/x", {"quiet": True, "cookiefile": "/tmp/c.txt"}, extractor
+        )
+        assert info["title"] == "с cookies"
+        anonymous = [c for c, cookie in seen if cookie is None]
+        assert anonymous == [[client] for client in YT_CLIENTS], "сначала все клиенты анонимно"
+        assert seen[-1] == ([YT_CLIENTS[0]], "/tmp/c.txt"), "и только потом с cookies"
+
+    def test_base_opts_pull_a_fresh_js_solver(self):
+        """Без JS-решателя web/mweb остаются без форматов («формат недоступен»)."""
+        from video_clipper.source import _base_opts
+
+        assert _base_opts(_clean_config())["remote_components"] == ["ejs:github"]
+
 
 class TestExplainError:
     def _cfg(self, tmp_path, age_days=None):
@@ -249,10 +287,12 @@ class TestExplainError:
             os.utime(path, (stamp, stamp))
         return _clean_config().with_overrides(cookies=str(path))
 
-    def test_bot_check_with_fresh_cookies_does_not_blame_cookies(self, tmp_path):
+    def test_bot_check_with_fresh_cookies_mentions_both_attempts(self, tmp_path):
+        """Свежий файл не оправдание: бот-чек воспроизводился именно с cookies."""
         text = explain_error(RuntimeError("Sign in to confirm you're not a bot"), self._cfg(tmp_path, 0.2))
-        assert "Дело не в cookies" in text
-        assert "повтори запрос" in text.lower()
+        assert "Пробовал и без cookies" in text
+        assert "перевыгрузи" in text.lower()
+        assert "повтори через 10–15 минут" in text.lower()
 
     def test_bot_check_with_stale_cookies_asks_for_refresh(self, tmp_path):
         text = explain_error(RuntimeError("Sign in to confirm you're not a bot"), self._cfg(tmp_path, 60))
@@ -375,7 +415,7 @@ class TestWindowDownload:
 
 
 class TestDownload:
-    def test_uses_config_proxy_and_cookies(self, tmp_path, sample_video):
+    def _cfg_with_cookies(self, tmp_path):
         cfg_file = tmp_path / "config.json"
         cookies = tmp_path / "cookies.txt"
         cookies.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
@@ -384,6 +424,10 @@ class TestDownload:
             f'"cache_dir": "{tmp_path / "cache"}", "default_resolution": 480}}',
             encoding="utf-8",
         )
+        return load_config(cfg_file).with_overrides(use_sections=True), cookies
+
+    def test_uses_config_proxy_and_anonymous_first(self, tmp_path, sample_video):
+        cfg, cookies = self._cfg_with_cookies(tmp_path)
         seen: list[dict] = []
 
         def fake_downloader(url, opts):
@@ -395,23 +439,39 @@ class TestDownload:
                 "requested_downloads": [{"filepath": str(sample_video)}],
             }
 
-        cfg = load_config(cfg_file).with_overrides(use_sections=True)
-        src = prepare_source(
-            "https://youtu.be/xyz",
-            cfg,
-            segments=[(10, 20)],
-            downloader=fake_downloader,
-        )
+        src = prepare_source("https://youtu.be/xyz", cfg, segments=[(10, 20)], downloader=fake_downloader)
         assert src.path == sample_video
         assert src.is_temporary is True
         download_opts = seen[-1]
         # ffmpeg cannot use SOCKS5, so downloads go through the local HTTP bridge
         # that tunnels to it; the SOCKS address itself is no longer passed on.
         assert download_opts["proxy"].startswith("http://127.0.0.1:")
-        assert download_opts["cookiefile"] == str(cookies)
+        # Cookies — запасной вариант: первым идёт анонимный запрос.
+        assert "cookiefile" not in download_opts
+        assert any(o.get("cookiefile") == str(cookies) for o in seen) is False, (
+            "пока анонимный заход отвечает, файл cookies не нужен"
+        )
         assert "480" in download_opts["format"]
         # 10 s out of 600 s coverage → only sections are fetched
         assert "download_ranges" in download_opts
+
+    def test_cookies_are_tried_when_anonymous_is_challenged(self, tmp_path, sample_video):
+        cfg, cookies = self._cfg_with_cookies(tmp_path)
+        seen: list[dict] = []
+
+        def fake_downloader(url, opts):
+            seen.append(opts)
+            if "cookiefile" not in opts:
+                raise RuntimeError("ERROR: [youtube] xyz: Sign in to confirm you're not a bot")
+            if opts.get("skip_download"):
+                return {"duration": 600, "title": "Sample"}
+            return {"title": "Sample", "requested_downloads": [{"filepath": str(sample_video)}]}
+
+        src = prepare_source("https://youtu.be/xyz", cfg, segments=[(10, 20)], downloader=fake_downloader)
+        assert src.path == sample_video
+        assert any(o.get("cookiefile") == str(cookies) for o in seen), (
+            "после бот-чека запрос должен повториться с cookies"
+        )
 
     def test_sections_used_for_small_coverage(self, sample_video, tmp_path):
         """A 10 s piece of a 600 s video is fetched as a section, not whole."""
