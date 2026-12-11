@@ -14,6 +14,7 @@ from video_clipper.probe import MediaInfo
 from video_clipper.segments import Segment, is_open_end, parse_range_spec
 from video_clipper.source import (
     SECTION_CLIENTS,
+    SectionRefused,
     YT_CLIENTS,
     resolve_open_ends_after_download,
     resolve_open_ends_for_source,
@@ -26,6 +27,14 @@ from video_clipper.source import (
     prepare_source,
     validate_against_source,
 )
+
+@pytest.fixture(autouse=True)
+def _no_section_pause(monkeypatch):
+    """Повтор участка не должен спать 75 секунд в тестах."""
+    from video_clipper import source as source_module
+
+    monkeypatch.setattr(source_module, "SECTION_RETRY_PAUSE", 0.0)
+
 
 def _clean_config(**overrides):
     """Конфиг только из кодовых значений: тесты не должны зависеть от config.json."""
@@ -638,6 +647,43 @@ class TestDownload:
         # на клиента два захода (с форматом и без), плюс один заход по умолчанию;
         # участок перебирает SECTION_CLIENTS, у них есть прогрессивный поток
         assert len(downloads) == len(SECTION_CLIENTS) * 2 + 1, "каждый клиент пробуется по разу"
+
+    def test_section_refusal_is_retried_once(self, tmp_path, sample_video, monkeypatch):
+        """Волновой отказ выдачи: один повтор через паузу, а не отказ с первого раза."""
+        import video_clipper.source as source_module
+
+        def no_window(*args, **kwargs):
+            raise RuntimeError("окно не в этом тесте")
+
+        monkeypatch.setattr(source_module, "download_window", no_window)
+        cfg = _clean_config().with_overrides(cache_dir=tmp_path / "cache", use_sections=True)
+        calls = {"n": 0, "ranges": 0}
+        limit = 2 * len(SECTION_CLIENTS)
+
+        def downloader(url, opts):
+            if opts.get("skip_download"):
+                return {"duration": 600}
+            calls["n"] += 1
+            if opts.get("download_ranges"):
+                calls["ranges"] += 1
+            if calls["ranges"] <= limit:
+                raise RuntimeError("ERROR: [youtube] X: Requested format is not available")
+            return {"requested_downloads": [{"filepath": str(sample_video)}]}
+
+        src = prepare_source("https://youtu.be/x", cfg, segments=[(0, 10)], downloader=downloader)
+        assert calls["ranges"] == limit + 1, "ровно один повторный раунд"
+        assert src.path == sample_video
+
+    def test_refusal_reasons_name_the_clients(self):
+        """Причина должна называть клиентов, а не заканчиваться «ffmpeg exited with code 1»."""
+        def extractor(url, opts):
+            raise RuntimeError("ERROR: [youtube] X: Requested format is not available")
+
+        with pytest.raises(SectionRefused) as err:
+            _extract_with_clients("https://youtu.be/x", {}, extractor)
+        text = str(err.value)
+        assert "mweb" in text and "формат недоступен" in text, text
+        assert "ffmpeg" not in text
 
     def test_short_section_is_an_error_not_a_clip(self, tmp_path, sample_video, monkeypatch):
         """Обрыв на CDN: 167 с из 447 — это ошибка, а не готовый клип."""

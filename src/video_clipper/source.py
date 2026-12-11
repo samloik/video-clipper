@@ -28,6 +28,18 @@ class SourceError(RuntimeError):
     """Raised when the source cannot be used (missing file, failed download)."""
 
 
+class SectionRefused(SourceError):
+    """No client could deliver the requested section; reasons are in the text."""
+
+    def __init__(self, reasons: list[tuple[str, str]], last: BaseException | None = None):
+        self.reasons = reasons
+        self.last = last
+        summary = "; ".join(
+            f"{client or 'клиент по умолчанию'} — {reason}" for client, reason in reasons[:4]
+        )
+        super().__init__(summary or "клиент не отдал участок")
+
+
 class ChallengeCooldown(SourceError):
     """The site is blocking this IP right now; the request was not even attempted."""
 
@@ -642,6 +654,34 @@ def _download(
             info, opts = _extract_with_clients(
                 url, opts, extract, clients=SECTION_CLIENTS if sections else None
             )
+        except SectionRefused as exc:
+            if not sections:
+                raise
+            if _is_auth_error(exc):
+                # A bot-check will fail the full download too, and a long video
+                # means hundreds of megabytes before the error — stop right here.
+                raise SourceError(
+                    f"Секционная загрузка отклонена сайтом. {explain_error(exc, cfg)}\n\n"
+                    f"Полную загрузку не начинаю — с этой блокировкой она тоже не пройдёт."
+                ) from exc
+            # Выдача YouTube волновая: 12.12.2026 в 03:49 и 04:06 все клиенты ответили
+            # «формат недоступен»/403, а через 20 минут тот же участок скачался.
+            # Один повтор дешевле, чем заставлять пользователя жать заново.
+            log.warning(
+                "Участок не получен (%s) — жду %.0f с и пробую ещё раз",
+                exc, SECTION_RETRY_PAUSE,
+            )
+            _sleep_or_cancel(cancel_event, SECTION_RETRY_PAUSE)
+            try:
+                info, opts = _extract_with_clients(
+                    url, opts, extract, clients=SECTION_CLIENTS
+                )
+            except SectionRefused as again:
+                raise SourceError(
+                    f"YouTube временно не отдал участок ({again}).\n\n"
+                    f"Полную загрузку {duration / 60:.0f}-минутного ролика не начинаю — при "
+                    f"ограничении выдачи она тоже не пройдёт. Повтори через 10–15 минут."
+                ) from again
         except Exception as exc:
             if not sections:
                 raise
@@ -826,6 +866,7 @@ def _extract_with_clients(
 
     last: Exception | None = None
     challenged = False
+    reasons: list[tuple[str, str]] = []
     for index, (label, group) in enumerate(groups):
         # Заход с cookies — только после того, как анонимный упёрся именно в бот-чек.
         # Если все клиенты ответили «формат недоступен» или сеть отвалилась, файл
@@ -845,18 +886,57 @@ def _extract_with_clients(
                 if _is_format_error(exc):
                     log.info("Формат недоступен у клиента %s%s — прошу лучший доступный",
                              client or "по умолчанию", suffix)
+                    _add_reason(reasons, client, "формат недоступен")
                     continue
                 if not _is_auth_error(exc):
+                    # 403 на CDN приходит как «ffmpeg exited with code 1» — это отказ
+                    # выдачи, а не поломка участка: он тоже годится в список причин.
+                    if _is_refusal(exc):
+                        _add_reason(reasons, client, _short_reason(exc))
                     raise
                 challenged = True
+                _add_reason(reasons, client, "бот-чек")
                 log.info("Бот-чек (клиент %s%s) — пробую другой клиент",
                          client or "по умолчанию", suffix)
     assert last is not None
+    if reasons and _is_youtube(url):
+        raise SectionRefused(reasons, last) from last
     raise last
 
 
 def _is_format_error(exc: BaseException) -> bool:
     return "requested format is not available" in str(exc).lower()
+
+
+def _add_reason(reasons: list[tuple[str, str]], client: str, reason: str) -> None:
+    """Не повторять одну причину для того же клиента дважды."""
+    entry = (client or "по умолчанию", reason)
+    if not reasons or reasons[-1] != entry:
+        reasons.append(entry)
+
+
+def _is_refusal(exc: BaseException) -> bool:
+    """Отказ выдачи (403, обрыв), который имеет смысл повторить чуть позже."""
+    text = str(exc).lower()
+    return any(
+        sign in text
+        for sign in ("403", "forbidden", "access denied", "exited with code 1",
+                     "timed out", "connection reset", "i/o error")
+    )
+
+
+def _short_reason(exc: BaseException) -> str:
+    """Короткая причина для сообщения: клиент, а не хвост трассировки."""
+    text = str(exc).lower()
+    if "requested format is not available" in text:
+        return "формат недоступен"
+    if is_bot_check(text):
+        return "бот-чек"
+    if "403" in text or "forbidden" in text or "access denied" in text:
+        return "403 на CDN"
+    if "exited with code 1" in text:
+        return "ffmpeg упал"
+    return str(exc).splitlines()[-1][:60]
 
 
 def _ytdlp_extract(url: str, opts: dict[str, Any]) -> dict[str, Any]:
@@ -977,6 +1057,8 @@ FULL_FALLBACK_MAX_SECONDS = 30 * 60
 
 def _is_auth_error(exc: Exception) -> bool:
     """Site asked for authentication / flagged the client as a bot."""
+    if isinstance(exc, SectionRefused) and exc.last is not None:
+        return _is_auth_error(exc.last)
     message = str(exc).lower()
     return any(sign in message for sign in COOKIE_SIGNS)
 
@@ -989,6 +1071,18 @@ def _clear_partials(cache_dir: Path) -> None:
                 leftover.unlink()
             except OSError:  # pragma: no cover
                 pass
+
+
+SECTION_RETRY_PAUSE = 75.0
+
+
+def _sleep_or_cancel(cancel_event: Any, seconds: float) -> None:
+    """Пауза, которую умеет прервать «стоп» из бота."""
+    if cancel_event is not None and hasattr(cancel_event, "wait"):
+        if cancel_event.wait(seconds):
+            raise RuntimeError("остановлено пользователем")
+        return
+    time.sleep(seconds)
 
 
 def _downloaded_path(info: dict[str, Any]) -> Path | None:
