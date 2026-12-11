@@ -220,6 +220,21 @@ class TestClientFallback:
         assert calls[0] == (["visionos"], "bv*[height<=720]+ba/b")
         assert calls[1] == (["visionos"], None), "второй заход — тот же клиент без формата"
 
+    def test_cookies_are_not_tried_after_format_errors(self):
+        """Без бот-чека cookies не помогут: это ещё один круг запросов."""
+        calls: list[dict] = []
+
+        def extractor(url, opts):
+            calls.append(opts)
+            raise RuntimeError("ERROR: [youtube] X: Requested format is not available")
+
+        with pytest.raises(RuntimeError):
+            _extract_with_clients(
+                "https://youtu.be/x", {"cookiefile": "/tmp/cookies.txt"}, extractor
+            )
+        assert calls, "анонимная лестница должна была пройти"
+        assert all("cookiefile" not in opts for opts in calls), "cookies без бот-чека — лишние полминуты"
+
     def test_client_that_yt_dlp_dropped_is_not_tried(self, monkeypatch):
         """Имя, которого нет в текущем yt-dlp, не тратит попытку и не попадает в лог."""
         from video_clipper import source as source_module

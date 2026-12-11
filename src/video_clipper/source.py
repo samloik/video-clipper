@@ -797,8 +797,10 @@ def _extract_with_clients(
     ladder_clients = tuple(clients) if clients else (
         supported_clients() if _is_youtube(url) else ()
     )
-    attempts: list[tuple[dict[str, Any], str, str]] = []  # (опции, метка, клиент)
+    groups: list[tuple[str, list[tuple[dict[str, Any], str]]]] = []  # (метка, попытки)
+    seen_variants: list[dict[str, Any]] = []
     for ladder, label in ladders:
+        group: list[tuple[dict[str, Any], str]] = []
         if _is_youtube(url):
             for client in ladder_clients:
                 # mweb отдаёт только прогрессивный 360p (itag 18): просить у него
@@ -811,28 +813,44 @@ def _extract_with_clients(
                     args = dict(variant.get("extractor_args") or {})
                     args["youtube"] = {"player_client": [client]}
                     variant["extractor_args"] = args
-                    if all(variant != seen for seen, _, _ in attempts):
-                        attempts.append((variant, label, client))
+                    if all(variant != seen for seen in seen_variants):
+                        seen_variants.append(variant)
+                        group.append((variant, client))
         else:
-            attempts.append((ladder, label, ""))
-    if not any(variant == opts for variant, _, _ in attempts):
-        attempts.append((opts, "по умолчанию", ""))
+            group.append((ladder, ""))
+            seen_variants.append(ladder)
+        if group:
+            groups.append((label, group))
+    if not any(variant == opts for variant in seen_variants):
+        groups.append(("по умолчанию", [(opts, "")]))
 
     last: Exception | None = None
-    for variant, label, client in attempts:
-        try:
-            return extract(url, variant), variant
-        except Exception as exc:
-            last = exc
-            suffix = f", {label}" if label else ""
-            if _is_format_error(exc):
-                log.info("Формат недоступен у клиента %s%s — прошу лучший доступный",
+    challenged = False
+    for index, (label, group) in enumerate(groups):
+        # Заход с cookies — только после того, как анонимный упёрся именно в бот-чек.
+        # Если все клиенты ответили «формат недоступен» или сеть отвалилась, файл
+        # cookies ничего не исправит, а каждый заход — это ещё полминуты.
+        if index and not challenged:
+            log.info("Анонимный заход не дал результата (%s) — cookies не помогут", last)
+            break
+        challenged = False
+        if label == "с cookies":
+            log.info("Анонимно YouTube отбил запрос — пробую с cookies")
+        for variant, client in group:
+            try:
+                return extract(url, variant), variant
+            except Exception as exc:
+                last = exc
+                suffix = f", {label}" if label else ""
+                if _is_format_error(exc):
+                    log.info("Формат недоступен у клиента %s%s — прошу лучший доступный",
+                             client or "по умолчанию", suffix)
+                    continue
+                if not _is_auth_error(exc):
+                    raise
+                challenged = True
+                log.info("Бот-чек (клиент %s%s) — пробую другой клиент",
                          client or "по умолчанию", suffix)
-                continue
-            if not _is_auth_error(exc):
-                raise
-            log.info("Бот-чек (клиент %s%s) — пробую другой клиент",
-                     client or "по умолчанию", suffix)
     assert last is not None
     raise last
 
