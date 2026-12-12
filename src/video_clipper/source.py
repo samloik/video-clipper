@@ -677,20 +677,28 @@ def _download(
                     f"Полную загрузку не начинаю — с этой блокировкой она тоже не пройдёт."
                 ) from exc
             # Выдача YouTube волновая: 12.12.2026 в 03:49 и 04:06 все клиенты ответили
-            # «формат недоступен»/403, а через 20 минут тот же участок скачался.
-            # Один повтор дешевле, чем заставлять пользователя жать заново.
-            log.warning(
-                "Участок не получен (%s) — жду %.0f с и пробую ещё раз",
-                exc, SECTION_RETRY_PAUSE,
-            )
-            _sleep_or_cancel(cancel_event, SECTION_RETRY_PAUSE)
-            try:
-                info, opts = _extract_with_clients(
-                    url, opts, extract, clients=SECTION_CLIENTS
+            # «формат недоступен»/403, а через 20 минут тот же участок скачался. При
+            # трёх узлах прокси, один из которых может быть мёртв, шанс попасть на
+            # рабочий за раунд — 2 из 3; два повтора поднимают его до 96 %.
+            refusal: Exception | None = exc
+            for attempt in range(1, SECTION_RETRY_ATTEMPTS + 1):
+                log.warning(
+                    "Участок не получен (%s) — пауза %.0f с, попытка %d/%d",
+                    refusal, SECTION_RETRY_PAUSE, attempt, SECTION_RETRY_ATTEMPTS,
                 )
-            except SectionRefused as again:
+                _sleep_or_cancel(cancel_event, SECTION_RETRY_PAUSE)
+                try:
+                    info, opts = _extract_with_clients(
+                        url, opts, extract, clients=SECTION_CLIENTS
+                    )
+                except SectionRefused as again:
+                    refusal = again
+                else:
+                    refusal = None
+                    break
+            if refusal is not None:
                 raise SourceError(
-                    f"YouTube временно не отдал участок ({again}).\n\n"
+                    f"YouTube временно не отдал участок ({refusal}).\n\n"
                     f"Полную загрузку {duration / 60:.0f}-минутного ролика не начинаю — при "
                     f"ограничении выдачи она тоже не пройдёт. Повтори через 10–15 минут."
                 ) from again
@@ -1090,6 +1098,8 @@ def _clear_partials(cache_dir: Path) -> None:
 
 
 SECTION_RETRY_PAUSE = 75.0
+# Сколько раз повторять секционный раунд после отказа выдачи.
+SECTION_RETRY_ATTEMPTS = 2
 
 
 def _sleep_or_cancel(cancel_event: Any, seconds: float) -> None:

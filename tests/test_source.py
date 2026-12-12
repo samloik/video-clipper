@@ -14,6 +14,7 @@ from video_clipper.probe import MediaInfo
 from video_clipper.segments import Segment, is_open_end, parse_range_spec
 from video_clipper.source import (
     SECTION_CLIENTS,
+    SECTION_RETRY_ATTEMPTS,
     SectionRefused,
     YT_CLIENTS,
     resolve_open_ends_after_download,
@@ -648,8 +649,8 @@ class TestDownload:
         # участок перебирает SECTION_CLIENTS, у них есть прогрессивный поток
         assert len(downloads) == len(SECTION_CLIENTS) * 2 + 1, "каждый клиент пробуется по разу"
 
-    def test_section_refusal_is_retried_once(self, tmp_path, sample_video, monkeypatch):
-        """Волновой отказ выдачи: один повтор через паузу, а не отказ с первого раза."""
+    def test_section_refusal_is_retried(self, tmp_path, sample_video, monkeypatch):
+        """Волновой отказ выдачи: повторные раунды через паузу, а не отказ сразу."""
         import video_clipper.source as source_module
 
         def no_window(*args, **kwargs):
@@ -666,12 +667,12 @@ class TestDownload:
             calls["n"] += 1
             if opts.get("download_ranges"):
                 calls["ranges"] += 1
-            if calls["ranges"] <= limit:
+            if calls["ranges"] < limit * (1 + SECTION_RETRY_ATTEMPTS):
                 raise RuntimeError("ERROR: [youtube] X: Requested format is not available")
             return {"requested_downloads": [{"filepath": str(sample_video)}]}
 
         src = prepare_source("https://youtu.be/x", cfg, segments=[(0, 10)], downloader=downloader)
-        assert calls["ranges"] == limit + 1, "ровно один повторный раунд"
+        assert calls["ranges"] == limit * (1 + SECTION_RETRY_ATTEMPTS), "все повторы израсходованы"
         assert src.path == sample_video
 
     def test_ffmpeg_403_moves_to_the_next_client(self):
