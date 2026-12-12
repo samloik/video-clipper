@@ -966,7 +966,9 @@ class ProgressReporter:
 
     @staticmethod
     def render(stage: str, fraction: float | None, detail: str) -> str:
-        head = {"download": "Скачиваю", "encode": "Кодирую"}.get(stage, stage or "Работаю")
+        head = {"download": "Скачиваю", "encode": "Кодирую", "wait": "Жду"}.get(
+            stage, stage or "Работаю"
+        )
         parts = [head]
         if fraction is not None:
             parts.append(f"{fraction * 100:.0f}%")
