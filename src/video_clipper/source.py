@@ -686,6 +686,12 @@ def _download(
                     "Участок не получен (%s) — пауза %.0f с, попытка %d/%d",
                     refusal, SECTION_RETRY_PAUSE, attempt, SECTION_RETRY_ATTEMPTS,
                 )
+                if progress is not None:
+                    progress(
+                        "wait", None,
+                        f"YouTube пока не отдаёт видео — жду {SECTION_RETRY_PAUSE:.0f} с "
+                        f"(попытка {attempt}/{SECTION_RETRY_ATTEMPTS})",
+                    )
                 _sleep_or_cancel(cancel_event, SECTION_RETRY_PAUSE)
                 try:
                     info, opts = _extract_with_clients(
@@ -1097,9 +1103,11 @@ def _clear_partials(cache_dir: Path) -> None:
                 pass
 
 
-SECTION_RETRY_PAUSE = 75.0
-# Сколько раз повторять секционный раунд после отказа выдачи.
-SECTION_RETRY_ATTEMPTS = 2
+SECTION_RETRY_PAUSE = 60.0
+# Сколько раз повторять секционный раунд после отказа выдачи. Волна отказа
+# длится минуты (12.12.2026: 10:43–10:50 все клиенты не отдавали формат, а в
+# 10:56 тот же запрос прошёл за 49 с), поэтому ждём до ~6 минут.
+SECTION_RETRY_ATTEMPTS = 4
 
 
 def _sleep_or_cancel(cancel_event: Any, seconds: float) -> None:
