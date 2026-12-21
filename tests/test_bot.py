@@ -1330,3 +1330,70 @@ class TestHandleMessage:
         bot = FakeBot()
         handle_message(bot, _cfg(tmp_path), {"chat": {"id": 1}, "text": "https://youtu.be/x 0:01-0:02"}, clipper=boom)
         assert any("сайт недоступен" in text for _, text in bot.messages)
+
+
+class TestClipForBotRoundedEnd:
+    """«…–6:30» на ролике 6:29.721: бот режет до конца ролика, а не отвечает ошибкой."""
+
+    def test_rounded_end_is_clipped_to_video(self, tmp_path, monkeypatch):
+        from video_clipper import bot as botmod
+        from video_clipper import cut as cutmod
+        from video_clipper import source as source_module
+        from video_clipper.probe import MediaInfo
+
+        src = source_module.Source(
+            path=tmp_path / "src.mp4",
+            title="ролик",
+            is_temporary=True,
+            info=MediaInfo(duration=389.721, has_video=True, has_audio=True),
+            offset=0.0,
+            kind="full",
+        )
+        src.path.write_bytes(b"mp4")
+        monkeypatch.setattr(source_module, "prepare_source", lambda *a, **kw: src)
+
+        seen: dict[str, object] = {}
+
+        def fake_cut(path, out_path, seg, **kw):
+            seen["seg"] = seg
+            seen["out"] = out_path
+            Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(out_path).write_bytes(b"mp4")
+            return cutmod.ClipResult(
+                source=path,
+                segment=seg,
+                output_path=Path(out_path),
+                duration=seg.duration,
+                mode="accurate",
+                size_bytes=3,
+            )
+
+        monkeypatch.setattr(cutmod, "cut_segment", fake_cut)
+        results, job = botmod.clip_for_bot(
+            "https://youtu.be/x", [Segment(285.0, 390.0)], False, _cfg(tmp_path)
+        )
+        seg = seen["seg"]
+        assert seg.start == 285.0 and seg.end == 389.721
+        assert job["shown"][0]["end"] == 389.721
+        assert "06:29.721" in Path(str(seen["out"])).name
+        assert results[0].segment.end == 389.721
+
+    def test_real_overrun_still_errors(self, tmp_path, monkeypatch):
+        from video_clipper import bot as botmod
+        from video_clipper import source as source_module
+        from video_clipper.probe import MediaInfo
+
+        src = source_module.Source(
+            path=tmp_path / "src.mp4",
+            title="ролик",
+            is_temporary=True,
+            info=MediaInfo(duration=389.721, has_video=True, has_audio=True),
+            offset=0.0,
+            kind="full",
+        )
+        src.path.write_bytes(b"mp4")
+        monkeypatch.setattr(source_module, "prepare_source", lambda *a, **kw: src)
+        with pytest.raises(ValueError, match="выходит за длительность"):
+            botmod.clip_for_bot(
+                "https://youtu.be/x", [Segment(285.0, 400.0)], False, _cfg(tmp_path)
+            )

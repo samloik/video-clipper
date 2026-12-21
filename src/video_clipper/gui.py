@@ -2489,9 +2489,10 @@ def default_clipper(
         progress=report,
     )
     try:
-        from .source import resolve_open_ends_after_download
+        from .source import fit_segments_to_source, resolve_open_ends_after_download
 
         segments = resolve_open_ends_after_download(segments, src)
+        segments = fit_segments_to_source(segments, src)
         original_segments = segments
         segments = shift_segments(segments, src.offset)
         validate_against_source(segments, src)

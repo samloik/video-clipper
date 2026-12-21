@@ -585,7 +585,12 @@ def clip_for_bot(
     """
     from .cut import cut_segment, pick_vertical_size, vertical_name
     from .segments import clip_filename
-    from .source import prepare_source, shift_segments, validate_against_source
+    from .source import (
+        fit_segments_to_source,
+        prepare_source,
+        shift_segments,
+        validate_against_source,
+    )
 
     src = prepare_source(
         source,
@@ -601,6 +606,7 @@ def clip_for_bot(
         if src.info.duration <= 0:
             raise ValueError("не удалось определить длительность ролика")
         segments = [Segment(0.0, floor_ms(src.info.duration))]
+    segments = fit_segments_to_source(segments, src)
     shifted = shift_segments(segments, src.offset)
     validate_against_source(shifted, src)
 

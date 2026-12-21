@@ -24,6 +24,7 @@ from .segments import (
     validate_segments,
 )
 from .source import (
+    fit_segments_to_source,
     is_url,
     prepare_source,
     resolve_open_ends_after_download,
@@ -103,6 +104,7 @@ def run_pipeline(args: Any, cfg: Config) -> list[ClipResult]:
                 return [result]
         # A section download starts at 0, so absolute times are mapped onto it;
         # file names and reports keep the times the user asked for.
+        segments = fit_segments_to_source(segments, src)
         original_segments = segments
         segments = shift_segments(segments, src.offset)
         validate_segments(

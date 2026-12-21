@@ -11,6 +11,7 @@ from video_clipper.segments import (
     resolve_open_ends,
     Segment,
     build_segments,
+    clamp_ends_to_duration,
     load_csv,
     load_json,
     clip_filename,
@@ -182,6 +183,50 @@ class TestValidateSegments:
     def test_empty(self):
         with pytest.raises(ValueError, match="пуст"):
             validate_segments([])
+
+
+class TestClampEndsToDuration:
+    def test_rounding_to_whole_second_is_clipped(self):
+        """6:30 на ролике 6:29.721 — округление, а не выход за ролик."""
+        out = clamp_ends_to_duration([Segment(285.0, 390.0)], 389.721)
+        assert len(out) == 1
+        assert out[0].start == 285.0
+        assert out[0].end == 389.721
+        validate_segments(out, duration=389.721)
+
+    def test_clip_lands_on_last_frame(self):
+        out = clamp_ends_to_duration([Segment(0.0, 60.0)], 59.4735)
+        assert out[0].end == 59.473
+
+    def test_tolerance_boundary_is_one_second(self):
+        assert clamp_ends_to_duration([Segment(0.0, 61.0)], 60.0)[0].end == 60.0
+        assert clamp_ends_to_duration([Segment(0.0, 61.001)], 60.0)[0].end == 61.001
+
+    def test_big_overrun_is_left_for_validation(self):
+        out = clamp_ends_to_duration([Segment(0.0, 75.0)], 60.0)
+        assert out[0].end == 75.0
+        with pytest.raises(ValueError, match="выходит за длительность"):
+            validate_segments(out, duration=60.0)
+
+    def test_end_inside_video_untouched(self):
+        seg = Segment(0.0, 30.0)
+        assert clamp_ends_to_duration([seg], 60.0) == [seg]
+
+    def test_open_end_untouched(self):
+        out = clamp_ends_to_duration([Segment(10.0, float("inf"))], 60.0)
+        assert is_open_end(out[0])
+
+    def test_unknown_duration_is_noop(self):
+        segs = [Segment(0.0, 390.0)]
+        assert clamp_ends_to_duration(segs, 0.0) is segs
+        assert clamp_ends_to_duration(segs, None) is segs
+
+    def test_start_at_or_beyond_end_is_not_clamped(self):
+        """Если начало уже за концом ролика, это ошибка — не поджимаем конец под него."""
+        out = clamp_ends_to_duration([Segment(389.9, 390.0)], 389.721)
+        assert out[0].end == 390.0
+        with pytest.raises(ValueError, match="выходит за длительность"):
+            validate_segments(out, duration=389.721)
 
 
 class TestNames:

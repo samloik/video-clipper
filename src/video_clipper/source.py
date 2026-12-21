@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import subprocess
 import threading
 import time
@@ -185,14 +186,17 @@ def fetch_metadata(
     if cached and time.time() - cached[0] < ttl:
         return cached[1]
     try:
-        extract = downloader or _ytdlp_extract
-        opts = {**_base_opts(cfg), "skip_download": True}
-        if _is_youtube(source):
-            # метаданные тоже зависят от клиента: default/web получают
-            # «page needs to be reloaded», mweb отдаёт длительность
-            meta, _ = _extract_with_clients(source, opts, extract)
+        if downloader is None:
+            meta = _metadata_mf(source, cfg, ttl)
         else:
-            meta = extract(source, opts) or {}
+            extract = downloader
+            opts = {**_base_opts(cfg), "skip_download": True}
+            if _is_youtube(source):
+                # метаданные тоже зависят от клиента: default/web получают
+                # «page needs to be reloaded», mweb отдаёт длительность
+                meta, _ = _extract_with_clients(source, opts, extract)
+            else:
+                meta = extract(source, opts) or {}
     except Exception as exc:  # metadata is best-effort, never fatal here
         log.info("Метаданные недоступны (%s): %s", source, exc)
         return {}
@@ -456,6 +460,20 @@ def resolve_open_ends_for_source(
     return resolve_open_ends(segments, duration)
 
 
+def fit_segments_to_source(segments: list[Segment], src: "Source") -> list[Segment]:
+    """Вписать отрезки в ролик до проверки: округлённый до секунды конец — не ошибка.
+
+    Для секционной загрузки не трогаем: её ``info.duration`` — длина куска, а не
+    ролика, и тихое укорачивание спрятало бы недогрузку (её и должен назвать
+    ``validate_against_source``).
+    """
+    from .segments import clamp_ends_to_duration
+
+    if getattr(src, "kind", "full") == "section":
+        return segments
+    return clamp_ends_to_duration(segments, src.absolute_duration)
+
+
 def validate_against_source(segments: list[Segment], src: "Source") -> None:
     """Проверить отрезки по скачанному источнику — с причиной, которая не врёт.
 
@@ -491,6 +509,349 @@ def _build_download_ranges(segments: list[tuple[float, float]]):
 
 
 def _download(
+    url: str,
+    cfg: Config,
+    segments: list[tuple[float, float]],
+    keep_source: bool,
+    downloader: Callable[[str, dict[str, Any]], dict[str, Any]] | None,
+    cancel_event: Any = None,
+    progress: Callable[[str, float | None, str], None] | None = None,
+) -> Source:
+    """Скачать источник: по умолчанию через общий mediafetch.
+
+    Подставной ``downloader`` (тесты, нестандартный yt-dlp) ведёт старым путём —
+    лестница клиентов клиппера и секции yt-dlp.
+    """
+    if downloader is not None:
+        return _download_legacy(url, cfg, segments, keep_source, downloader, cancel_event, progress)
+    return _download_mediafetch(url, cfg, segments, keep_source, cancel_event, progress)
+
+
+def _mediafetch_config(cfg: Config):
+    """Настройки mediafetch из конфига клиппера: прокси и cookies проекта главнее."""
+    from mediafetch.config import load_config as mf_load_config
+
+    mf_cfg = mf_load_config()
+    cookies = Path(cfg.cookies).expanduser() if cfg.cookies else None
+    if cookies is not None and not cookies.is_file():
+        log.warning("Файл cookies не найден, продолжаю без него: %s", cfg.cookies)
+        cookies = None
+    return replace(
+        mf_cfg,
+        proxy=cfg.proxy or "",
+        cookies_path=str(cookies) if cookies is not None else None,
+    )
+
+
+def _metadata_mf(url: str, cfg: Config, ttl: float = META_TTL) -> dict[str, Any]:
+    """Метаданные через mediafetch; кладём в общий кэш клиппера (_META_CACHE)."""
+    from mediafetch import fetch as mf_fetch
+
+    meta = mf_fetch.metadata(url, _mediafetch_config(cfg), ttl=ttl) or {}
+    if meta.get("duration"):
+        _META_CACHE[url] = (time.time(), meta)
+    return meta
+
+
+def _safe_stem(text: str, limit: int) -> str:
+    return re.sub(r'[\\/:*?"<>|]+', "_", text or "").strip()[:limit] or "video"
+
+
+def _place_full(media: Any, cache_dir: Path) -> Path:
+    """Полный файл — в корень кэша под именем «название-id.ext».
+
+    По этому имени его находит find_cached_source (повторная нарезка в сессии
+    не качает ролик заново), поэтому mediafetch-каталог dl-* не остаётся.
+    """
+    title = _safe_stem(media.title or media.video_id or "video", 80)
+    vid = _safe_stem(media.video_id or "video", 40)
+    target = cache_dir / f"{title}-{vid}{media.path.suffix}"
+    if media.path != target:
+        if target.exists():
+            target.unlink(missing_ok=True)
+        shutil.move(str(media.path), target)
+        try:
+            media.path.parent.rmdir()
+        except OSError:
+            pass
+    return target
+
+
+def _mf_bot_check(exc: BaseException) -> bool:
+    """Бот-чек в терминах mediafetch: и по тексту, и по причине отказа клиента."""
+    from mediafetch.ladder import Refused, is_bot_check as mf_is_bot_check
+
+    if mf_is_bot_check(exc):
+        return True
+    if isinstance(exc, Refused) and any(reason == "бот-чек" for _, reason in exc.reasons):
+        return True
+    return is_bot_check(str(exc))
+
+
+def _map_fetch_error(
+    url: str,
+    cfg: Config,
+    exc: Exception,
+    *,
+    sections: bool,
+    duration: float,
+) -> SourceError:
+    """Отказ mediafetch → текст клиппера (те же формулировки, что и раньше)."""
+    if sections:
+        if _mf_bot_check(exc):
+            return SourceError(
+                f"Секционная загрузка отклонена сайтом. {explain_error(exc, cfg)}\n\n"
+                f"Полную загрузку не начинаю — с этой блокировкой она тоже не пройдёт."
+            )
+        if duration <= 0:
+            return SourceError(
+                f"Не удалось взять только участки ({exc}), а длительность ролика "
+                f"неизвестна.\n\nПолную загрузку наугад не начинаю: при таком "
+                f"ограничении она тоже не пройдёт, а качать придётся десятки-сотни "
+                f"мегабайт. Повтори запрос через 10–15 минут."
+            )
+        return SourceError(
+            f"Не удалось взять только участки ({exc}).\n\n"
+            f"Полную загрузку {duration / 60:.0f}-минутного ролика не начинаю: это "
+            f"десятки-сотни мегабайт, а сбой участка обычно означает, что и она "
+            f"не пройдёт. Повтори запрос через 10–15 минут."
+        )
+    return SourceError(f"Не удалось скачать {url}: {_with_cookie_hint(exc, cfg)}")
+
+
+def _probe_section(path: Path, cfg: Config) -> tuple[MediaInfo, float]:
+    """Паспорт участка и реальное начало файла (файл с -copyts хранит метки)."""
+    probed = probe_media(str(path), cfg.ffprobe_path)
+    start_time = _first_time(path, cfg.ffprobe_path) or 0.0
+    if start_time > 0.5 and probed.duration:
+        probed = replace(probed, duration=max(0.0, probed.duration - start_time))
+    return probed, start_time
+
+
+def _merge_sections(parts: list[Path], target: Path) -> Path:
+    """Склеить участки в один файл (yt-dlp делал то же самое внутри download_ranges)."""
+    listing = target.with_suffix(".concat.txt")
+    listing.write_text(
+        "".join(f"file '{p.as_posix()}'\n" for p in parts), encoding="utf-8"
+    )
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat",
+        "-safe", "0", "-i", str(listing), "-c", "copy", str(target),
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=SECTION_TIMEOUT)
+    finally:
+        listing.unlink(missing_ok=True)
+    if result.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
+        raise SourceError((result.stderr or "ffmpeg не склеил участки").strip()[:200])
+    for part in parts:
+        part.unlink(missing_ok=True)
+        try:
+            part.parent.rmdir()
+        except OSError:
+            pass
+    return target
+
+
+def _download_mediafetch(
+    url: str,
+    cfg: Config,
+    segments: list[tuple[float, float]],
+    keep_source: bool,
+    cancel_event: Any = None,
+    progress: Callable[[str, float | None, str], None] | None = None,
+) -> Source:
+    """Скачать через mediafetch: метаданные, участок или весь ролик, повторы на волне отказов."""
+    from mediafetch import fetch as mf_fetch
+    from mediafetch.ladder import FetchError
+
+    if time.time() < _challenge_until:
+        raise ChallengeCooldown(_challenge_until)
+
+    cache_dir = cfg.cache_dir
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    height = cfg.default_resolution
+    mf_cfg = _mediafetch_config(cfg)
+
+    def report(fraction: float | None, text: str = "") -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            # mediafetch не знает про отмену — рвём загрузку из прогресс-хука yt-dlp
+            raise RuntimeError("остановлено пользователем")
+        if progress is not None:
+            progress("download", fraction, text)
+
+    try:
+        meta = _metadata_mf(url, cfg)
+    except Exception as exc:  # noqa: BLE001 - метаданные best-effort
+        log.warning("Метаданные не получены: %s", exc)
+        meta = {}
+    duration = float(meta.get("duration") or 0.0)
+    if segments and duration > 0:
+        for start, end in segments:
+            if math.isinf(end):
+                continue  # «до конца» — конец и есть длительность
+            if end > duration + 0.5:
+                raise SourceError(
+                    f"Отрезок {format_timecode(start)}–{format_timecode(end)} выходит за конец "
+                    f"ролика ({format_timecode(duration)}). Скачивание не начинал — поправь таймкод."
+                )
+    sections = bool(segments) and (
+        duration == 0 or _coverage(segments, duration) <= SECTION_COVERAGE
+    )
+    if sections and duration == 0:
+        log.info("Длительность видео неизвестна — пробую скачать только участки")
+    cookie_warning(cfg)
+    log.info("Скачивание %s через mediafetch (макс. %sp)", url, height)
+
+    try:
+        if sections:
+            source = _download_sections_mf(
+                url, cfg, mf_cfg, segments, duration, report, cancel_event, progress
+            )
+            if source is not None:
+                return source
+            # короткий ролик: откат на полную загрузку (как и раньше)
+            log.warning("Секционная загрузка не удалась — качаю видео целиком")
+        media = mf_fetch.fetch(
+            url,
+            want="video",
+            quality={"video": height, "audio": False},
+            out_dir=cache_dir,
+            progress=report,
+            cfg=mf_cfg,
+            keep=False,
+        )
+    except SourceError:
+        raise
+    except FetchError as exc:
+        if _mf_bot_check(exc):
+            note_challenge()
+            log.warning(
+                "YouTube отбил запрос — пауза до %s",
+                time.strftime("%H:%M", time.localtime(_challenge_until)),
+            )
+        raise _map_fetch_error(url, cfg, exc, sections=sections, duration=duration) from exc
+    except Exception as exc:  # noqa: BLE001 - ошибки yt-dlp/Python → SourceError
+        if str(exc) == "остановлено пользователем":
+            raise
+        raise SourceError(f"Не удалось скачать {url}: {_with_cookie_hint(exc, cfg)}") from exc
+
+    path = _place_full(media, cache_dir)
+    probed = probe_media(str(path), cfg.ffprobe_path)
+    return Source(
+        path=path,
+        title=str(media.title or path.stem),
+        is_temporary=not keep_source,
+        info=probed,
+        url=url,
+    )
+
+
+def _download_sections_mf(
+    url: str,
+    cfg: Config,
+    mf_cfg: Any,
+    segments: list[tuple[float, float]],
+    duration: float,
+    report: Callable[[float | None, str], None],
+    cancel_event: Any,
+    progress: Callable[[str, float | None, str], None] | None,
+) -> Source | None:
+    """Участки через mediafetch: окно/секция, повторы на волне отказов, склейка.
+
+    Возвращает None, если участок не дался не-отказом (короткий ролик — качать
+    целиком). Отказы выдачи и бот-чек поднимают SourceError с текстом клиппера.
+    """
+    from mediafetch import fetch as mf_fetch
+    from mediafetch.ladder import FetchError, Refused
+
+    target_dir = cfg.cache_dir / "sections"
+    parts: list[tuple[float, float, Path, float, str]] = []
+    title = ""
+    for start, end in segments:
+        media = None
+        refusal: Exception | None = None
+        for attempt in range(1, SECTION_RETRY_ATTEMPTS + 1):
+            try:
+                media = mf_fetch.fetch(
+                    url,
+                    want="video",
+                    quality={"video": cfg.default_resolution, "audio": False},
+                    start=start,
+                    end=end,
+                    out_dir=target_dir,
+                    progress=report,
+                    cfg=mf_cfg,
+                    keep=False,
+                )
+                break
+            except FetchError as exc:
+                if _mf_bot_check(exc):
+                    raise _map_fetch_error(url, cfg, exc, sections=True, duration=duration) from exc
+                if not isinstance(exc, Refused):
+                    # не отказ выдачи: короткий ролик — качаем целиком
+                    if "полностью" in str(exc).lower():
+                        raise SourceError(str(exc)) from exc
+                    if duration <= 0 or duration <= FULL_FALLBACK_MAX_SECONDS:
+                        log.warning("Участок не скачался (%s) — будет полная загрузка", exc)
+                        return None
+                    raise _map_fetch_error(url, cfg, exc, sections=True, duration=duration) from exc
+                refusal = exc
+                if attempt < SECTION_RETRY_ATTEMPTS:
+                    log.warning(
+                        "Участок не получен (%s) — пауза %.0f с, попытка %d/%d",
+                        exc, SECTION_RETRY_PAUSE, attempt, SECTION_RETRY_ATTEMPTS,
+                    )
+                    if progress is not None:
+                        progress(
+                            "wait", None,
+                            f"YouTube пока не отдаёт видео — жду {SECTION_RETRY_PAUSE:.0f} с "
+                            f"(попытка {attempt}/{SECTION_RETRY_ATTEMPTS})",
+                        )
+                    _sleep_or_cancel(cancel_event, SECTION_RETRY_PAUSE)
+        if media is None:
+            raise SourceError(
+                f"YouTube временно не отдал участок ({refusal}).\n\n"
+                f"Полную загрузку {duration / 60:.0f}-минутного ролика не начинаю — при "
+                f"ограничении выдачи она тоже не пройдёт. Повтори через 10–15 минут."
+            ) from refusal
+        probed, start_time = _probe_section(media.path, cfg)
+        offset = start_time if start_time > 0.5 else float(media.offset or start)
+        title = title or str(media.title or "")
+        parts.append((start, end, media.path, offset, str(media.title or "")))
+
+    if len(parts) == 1:
+        start, end, path, offset, _title = parts[0]
+    else:
+        sections_dir = target_dir / "merged"
+        sections_dir.mkdir(parents=True, exist_ok=True)
+        target = sections_dir / f"ranges-{int(parts[0][0])}-{int(parts[-1][1])}.mp4"
+        path = _merge_sections([p[2] for p in parts], target)
+        offset = parts[0][3]
+        probed = probe_media(str(path), cfg.ffprobe_path)
+
+    if len(segments) == 1:
+        start, end = segments[0]
+        if not math.isinf(end):
+            expected = end - start
+            if probed.duration > 0 and probed.duration < expected - SECTION_SHORTFALL:
+                path.unlink(missing_ok=True)
+                raise SourceError(
+                    f"Участок скачался не полностью: {probed.duration:.0f} с из "
+                    f"{expected:.0f} — повтори запрос"
+                )
+    return Source(
+        path=path,
+        title=title or path.stem,
+        is_temporary=True,
+        info=probed,
+        url=url,
+        offset=offset,
+        kind="section",
+    )
+
+
+def _download_legacy(
     url: str,
     cfg: Config,
     segments: list[tuple[float, float]],
@@ -707,7 +1068,7 @@ def _download(
                     f"YouTube временно не отдал участок ({refusal}).\n\n"
                     f"Полную загрузку {duration / 60:.0f}-минутного ролика не начинаю — при "
                     f"ограничении выдачи она тоже не пройдёт. Повтори через 10–15 минут."
-                ) from again
+                ) from refusal
         except Exception as exc:
             if not sections:
                 raise

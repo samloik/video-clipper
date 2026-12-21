@@ -24,6 +24,7 @@ from video_clipper.source import (
     SourceError,
     _extract_with_clients,
     explain_error,
+    fit_segments_to_source,
     is_url,
     prepare_source,
     validate_against_source,
@@ -675,6 +676,28 @@ class TestDownload:
         assert calls["ranges"] == limit * (1 + SECTION_RETRY_ATTEMPTS), "все повторы израсходованы"
         assert src.path == sample_video
 
+    def test_section_refusal_after_retries_names_reason(self, tmp_path, monkeypatch):
+        """Все раунды отказали: ошибка называет причину, а не падает на `again`."""
+        import video_clipper.source as source_module
+
+        def no_window(*args, **kwargs):
+            raise RuntimeError("окно не в этом тесте")
+
+        monkeypatch.setattr(source_module, "download_window", no_window)
+        cfg = _clean_config().with_overrides(cache_dir=tmp_path / "cache", use_sections=True)
+        calls = {"ranges": 0}
+
+        def downloader(url, opts):
+            if opts.get("skip_download"):
+                return {"duration": 600}
+            if opts.get("download_ranges"):
+                calls["ranges"] += 1
+            raise RuntimeError("ERROR: [youtube] X: Requested format is not available")
+
+        with pytest.raises(SourceError, match="YouTube временно не отдал участок"):
+            prepare_source("https://youtu.be/x", cfg, segments=[(0, 10)], downloader=downloader)
+        assert calls["ranges"] == 2 * len(SECTION_CLIENTS) * (1 + SECTION_RETRY_ATTEMPTS)
+
     def test_ffmpeg_403_moves_to_the_next_client(self):
         """403 на CDN — отказ выдачи, а не повод оборвать перебор клиентов."""
         def extractor(url, opts):
@@ -735,6 +758,29 @@ class TestDownload:
             validate_against_source([Segment(0.0, 447.0)], src)
         assert "короче запроса" in str(err.value), str(err.value)
         assert "длительность видео" not in str(err.value)
+
+    def test_fit_clips_the_rounded_end_for_the_whole_video(self, sample_video):
+        """6:30 на ролике 6:29.721 — конец поджимается, отрезок проходит проверку."""
+        src = Source(
+            path=sample_video, title="x", is_temporary=True,
+            info=MediaInfo(duration=389.721, has_video=True, has_audio=True),
+            offset=0.0, kind="full",
+        )
+        out = fit_segments_to_source([Segment(285.0, 390.0)], src)
+        assert out[0].end == 389.721
+        validate_against_source(out, src)
+
+    def test_fit_uses_absolute_duration_for_a_section(self, sample_video):
+        """Участок со смещением: конец ролика — offset + длина куска."""
+        src = Source(
+            path=sample_video, title="x", is_temporary=True,
+            info=MediaInfo(duration=105.0, has_video=True, has_audio=True),
+            offset=285.0, kind="section",
+        )
+        out = fit_segments_to_source([Segment(285.0, 390.0)], src)
+        assert out[0].end == 390.0  # секцию не трогаем, её проверит validate_against_source
+        with pytest.raises(ValueError, match="короче запроса"):
+            validate_against_source([Segment(0.0, 106.0)], src)
 
     def test_download_reports_progress(self, sample_video, tmp_path):
         events: list[tuple[str, float | None, str]] = []
@@ -875,3 +921,234 @@ class TestSectionDuration:
         src = self._section_source(offset=11.0, length=17.2)
         segments = [parse_range_spec("11-20")]
         assert resolve_open_ends_after_download(segments, src) == segments
+
+
+class TestMediafetchDownload:
+    """Загрузка по умолчанию идёт через общий mediafetch (без подставного downloader)."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_caches(self):
+        from video_clipper import source as source_module
+
+        source_module._DOWNLOADED.clear()
+        source_module._META_CACHE.clear()
+        source_module.clear_challenge()
+        yield
+        source_module._DOWNLOADED.clear()
+        source_module._META_CACHE.clear()
+        source_module.clear_challenge()
+
+    @staticmethod
+    def _cfg(tmp_path, **overrides):
+        base = {"cache_dir": tmp_path / "cache"}
+        base.update(overrides)
+        return _clean_config().with_overrides(**base)
+
+    @staticmethod
+    def _meta(monkeypatch, duration):
+        monkeypatch.setattr(
+            "mediafetch.fetch.metadata",
+            lambda url, cfg, ttl=0: {"title": "Sample", "duration": duration},
+        )
+
+    @staticmethod
+    def _media(sample_video, tmp_path, *, kind="video", offset=0.0, title="Sample", vid="abc123"):
+        from mediafetch.fetch import Media
+
+        dl = tmp_path / f"dl-{vid}-{kind}"
+        dl.mkdir(parents=True, exist_ok=True)
+        path = dl / f"{vid}-{title}.mp4"
+        path.write_bytes(sample_video.read_bytes())
+        return Media(
+            path=path, kind=kind, title=title, video_id=vid,
+            url="https://youtu.be/abc123", duration=10.0, offset=offset,
+        )
+
+    def test_full_download_goes_through_mediafetch(self, sample_video, tmp_path, monkeypatch):
+        self._meta(monkeypatch, 30)
+        calls = []
+
+        def fake_fetch(url, **kw):
+            calls.append(kw)
+            return self._media(sample_video, tmp_path)
+
+        monkeypatch.setattr("mediafetch.fetch.fetch", fake_fetch)
+        cfg = self._cfg(tmp_path, keep_source=True)
+        src = prepare_source("https://youtu.be/abc123", cfg, segments=[(0, 28)], keep_source=True)
+
+        assert calls[0]["want"] == "video"
+        assert calls[0]["quality"] == {"video": 720, "audio": False}
+        assert "start" not in calls[0] and calls[0]["out_dir"] == cfg.cache_dir
+        assert src.kind == "full" and src.offset == 0.0
+        assert src.path.parent == cfg.cache_dir
+        assert src.path.name == "Sample-abc123.mp4", "имя должно находиться find_cached_source"
+        assert src.is_temporary is False
+
+    def test_section_download_passes_range(self, sample_video, tmp_path, monkeypatch):
+        self._meta(monkeypatch, 600)
+        calls = []
+
+        def fake_fetch(url, **kw):
+            calls.append(kw)
+            return self._media(sample_video, tmp_path, kind="section", offset=10.0)
+
+        monkeypatch.setattr("mediafetch.fetch.fetch", fake_fetch)
+        cfg = self._cfg(tmp_path)
+        src = prepare_source("https://youtu.be/abc123", cfg, segments=[(10, 20)])
+
+        assert calls[0]["start"] == 10 and calls[0]["end"] == 20
+        assert src.kind == "section" and src.offset == 10.0
+        assert src.is_temporary is True
+
+    def test_bot_check_on_section_is_not_retried(self, tmp_path, monkeypatch):
+        from mediafetch.ladder import Refused
+
+        self._meta(monkeypatch, 600)
+        calls = []
+
+        def fake_fetch(url, **kw):
+            calls.append(kw)
+            raise Refused([("visionos", "бот-чек")], RuntimeError("Sign in to confirm you're not a bot"))
+
+        monkeypatch.setattr("mediafetch.fetch.fetch", fake_fetch)
+        with pytest.raises(SourceError) as err:
+            prepare_source("https://youtu.be/abc123", self._cfg(tmp_path), segments=[(10, 20)])
+        assert "Секционная загрузка отклонена сайтом" in str(err.value)
+        assert len(calls) == 1, "бот-чек не повторяем"
+
+    def test_refusal_wave_is_retried_then_reported(self, tmp_path, monkeypatch):
+        from mediafetch.ladder import Refused
+
+        self._meta(monkeypatch, 600)
+        calls = []
+
+        def fake_fetch(url, **kw):
+            calls.append(kw)
+            raise Refused([("mweb", "формат недоступен")], RuntimeError("Requested format is not available"))
+
+        monkeypatch.setattr("mediafetch.fetch.fetch", fake_fetch)
+        seen_progress = []
+        with pytest.raises(SourceError) as err:
+            prepare_source(
+                "https://youtu.be/abc123", self._cfg(tmp_path), segments=[(10, 20)],
+                progress=lambda stage, fraction, detail: seen_progress.append((stage, detail)),
+            )
+        assert "YouTube временно не отдал участок" in str(err.value)
+        assert len(calls) == SECTION_RETRY_ATTEMPTS
+        assert [s for s, _ in seen_progress].count("wait") == SECTION_RETRY_ATTEMPTS - 1
+
+    def test_section_wave_then_success(self, sample_video, tmp_path, monkeypatch):
+        from mediafetch.ladder import Refused
+
+        self._meta(monkeypatch, 600)
+        calls = []
+
+        def fake_fetch(url, **kw):
+            calls.append(kw)
+            if len(calls) == 1:
+                raise Refused([("mweb", "403 на CDN")], RuntimeError("HTTP Error 403"))
+            return self._media(sample_video, tmp_path, kind="section", offset=10.0)
+
+        monkeypatch.setattr("mediafetch.fetch.fetch", fake_fetch)
+        src = prepare_source("https://youtu.be/abc123", self._cfg(tmp_path), segments=[(10, 20)])
+        assert src.kind == "section" and len(calls) == 2
+
+    def test_short_video_section_failure_falls_back_to_full(self, sample_video, tmp_path, monkeypatch):
+        from mediafetch.ladder import FetchError
+
+        self._meta(monkeypatch, 30)
+        calls = []
+
+        def fake_fetch(url, **kw):
+            calls.append(kw)
+            if "start" in kw:
+                raise FetchError("ERROR: ffmpeg exited with code 1")
+            return self._media(sample_video, tmp_path)
+
+        monkeypatch.setattr("mediafetch.fetch.fetch", fake_fetch)
+        src = prepare_source("https://youtu.be/abc123", self._cfg(tmp_path), segments=[(0, 10)])
+        assert src.kind == "full" and len(calls) == 2
+        assert "start" not in calls[-1]
+
+    def test_bot_check_on_full_download_sets_cooldown(self, tmp_path, monkeypatch):
+        from mediafetch.ladder import FetchError
+
+        from video_clipper import source as source_module
+
+        self._meta(monkeypatch, 30)
+
+        def fake_fetch(url, **kw):
+            raise FetchError("Sign in to confirm you're not a bot")
+
+        monkeypatch.setattr("mediafetch.fetch.fetch", fake_fetch)
+        try:
+            with pytest.raises(SourceError) as err:
+                prepare_source("https://youtu.be/abc123", self._cfg(tmp_path), segments=[(0, 28)])
+            assert "Не удалось скачать" in str(err.value)
+            assert source_module.challenge_until() > time.time()
+        finally:
+            source_module.clear_challenge()
+
+    def test_progress_reaches_caller_and_cancel_aborts(self, sample_video, tmp_path, monkeypatch):
+        import threading
+
+        self._meta(monkeypatch, 30)
+        cancel = threading.Event()
+        seen = []
+
+        def fake_fetch(url, **kw):
+            kw["progress"](0.5, "скачиваю 1.0 МБ")
+            return self._media(sample_video, tmp_path)
+
+        monkeypatch.setattr("mediafetch.fetch.fetch", fake_fetch)
+        src = prepare_source(
+            "https://youtu.be/abc123", self._cfg(tmp_path), segments=[(0, 28)],
+            progress=lambda stage, fraction, detail: seen.append((stage, fraction, detail)),
+        )
+        assert src.path.is_file()
+        assert ("download", 0.5, "скачиваю 1.0 МБ") in seen
+
+        cancel.set()
+
+        def cancelling_fetch(url, **kw):
+            kw["progress"](0.1, "…")
+
+        monkeypatch.setattr("mediafetch.fetch.fetch", cancelling_fetch)
+        with pytest.raises(RuntimeError, match="остановлено"):
+            prepare_source(
+                "https://youtu.be/other", self._cfg(tmp_path), segments=[(0, 28)],
+                cancel_event=cancel,
+            )
+
+    def test_metadata_and_cache_use_mediafetch(self, tmp_path, monkeypatch):
+        from video_clipper.source import cached_metadata, fetch_metadata
+
+        seen = []
+
+        def fake_metadata(url, cfg, ttl=0):
+            seen.append((url, cfg.proxy, cfg.cookies_path))
+            return {"title": "Проверка", "duration": 42.0}
+
+        monkeypatch.setattr("mediafetch.fetch.metadata", fake_metadata)
+        url = "https://youtu.be/metadata-only-1"
+        cfg = self._cfg(tmp_path, proxy="socks5://127.0.0.1:10808")
+        meta = fetch_metadata(url, cfg)
+        assert meta["duration"] == 42.0
+        assert cached_metadata(url)["title"] == "Проверка"
+        assert seen and seen[0][1] == "socks5://127.0.0.1:10808"
+
+    def test_two_far_ranges_are_merged(self, sample_video, tmp_path, monkeypatch):
+        self._meta(monkeypatch, 600)
+        calls = []
+
+        def fake_fetch(url, **kw):
+            calls.append((kw.get("start"), kw.get("end")))
+            return self._media(sample_video, tmp_path, kind="section", offset=kw["start"],
+                               vid=f"{int(kw['start'])}")
+
+        monkeypatch.setattr("mediafetch.fetch.fetch", fake_fetch)
+        src = prepare_source("https://youtu.be/abc123", self._cfg(tmp_path),
+                             segments=[(10, 20), (300, 310)])
+        assert calls == [(10, 20), (300, 310)]
+        assert src.path.is_file() and src.kind == "section" and src.offset == 10.0
+        assert src.info.duration == pytest.approx(20.0, abs=0.5)

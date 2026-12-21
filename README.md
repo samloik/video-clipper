@@ -266,6 +266,11 @@ https://youtu.be/ID 0:05 0:12 fast
 .venv/bin/python -m pytest tests/ -q
 ```
 
+Загрузка (полный файл и участок) идёт через общий слой `mediafetch`
+(`mediafetch.fetch`): лестница клиентов YouTube, общие cookies, прокси netgate, докачка
+после обрыва. Свой путь yt-dlp остался только для `downloader=...` (тесты) и предпросмотра
+кадров (`preview.py`).
+
 Тесты не ходят в сеть: yt-dlp мокается, видео для интеграционных тестов генерируется
 локально через `ffmpeg -f lavfi -i testsrc`.
 

@@ -287,6 +287,38 @@ def build_segments(
     return segments
 
 
+# Насколько конец может выходить за длительность ролика, чтобы считаться
+# округлением до секунды: ролик 00:06:29.721, запрос «…–00:06:30».
+END_ROUND_TOLERANCE = 1.0
+
+
+def clamp_ends_to_duration(
+    segments: list["Segment"], duration: float | None, tolerance: float = END_ROUND_TOLERANCE
+) -> list["Segment"]:
+    """Урезать конец отрезка по длительности, если это округление до секунды.
+
+    «00:04:45–00:06:30» на ролике 00:06:29.721 выходит за конец меньше чем на
+    секунду — человек округлил длительность. Такой конец заменяем реальной
+    длительностью (вниз, через ``floor_ms``), чтобы клип заканчивался на
+    последнем кадре. Выход больше допуска не трогаем: его отвергнет
+    ``validate_segments``, и это честная ошибка ввода.
+    """
+    if not duration or duration <= 0:
+        return segments
+    limit = floor_ms(duration)
+    result: list[Segment] = []
+    for seg in segments:
+        if (
+            not is_open_end(seg)
+            and limit < seg.end <= duration + tolerance
+            and seg.start < limit
+        ):
+            result.append(Segment(seg.start, limit, seg.name))
+        else:
+            result.append(seg)
+    return result
+
+
 def validate_segments(
     segments: list[Segment], duration: float | None = None, allow_overlap: bool = False
 ) -> None:

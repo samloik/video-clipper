@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
+    # Общий слой скачивания: лестница клиентов YouTube, cookies, прокси netgate,
+    # докачка после обрыва, метаданные. Полный файл и участок идут через него.
+    "mediafetch @ git+https://github.com/samloik/mediafetch.git@8d8f990abbe29311718b3c7b35d93017609a27d7",
     # 2026.12.6 — первая версия, чей JS-решатель (EJS 0.9.0) ещё понимает
     # текущий плеер YouTube: на 2026.10.x mweb/web остаются без форматов.
     "yt-dlp>=2026.12.6",
