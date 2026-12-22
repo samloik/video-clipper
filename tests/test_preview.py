@@ -9,7 +9,6 @@ import subprocess
 import pytest
 
 from video_clipper.config import load_config
-from pathlib import Path
 
 from video_clipper.preview import (
     FRAME_CACHE_LIMIT,
@@ -24,6 +23,7 @@ from video_clipper.preview import (
     remember_frame,
     link_problem,
     resolve_for_time,
+    stream_failure,
     stream_info,
     windows_dir,
 )
@@ -161,14 +161,13 @@ class TestPreviewWindow:
 
         calls = {}
 
-        def fake_window(source, cfg_, start, end, out_dir):
+        def fake_window(cfg_, source, start, end, out_dir):
             calls.update(source=source, start=start, end=end, out_dir=out_dir)
             return downloaded, start, {"title": "ролик"}
 
         import video_clipper.preview as preview_module
-        import video_clipper.source as source_module
 
-        monkeypatch.setattr(source_module, "download_window", fake_window)
+        monkeypatch.setattr("mediafetch.stream.download_window", fake_window)
         monkeypatch.setattr(preview_module, "cached_stream", lambda source: {"duration": 600.0})
         path, start, end = ensure_window(url, cfg, 300)
         assert calls["start"] == 298.0 and calls["end"] == 318.0
@@ -190,11 +189,9 @@ class TestPreviewWindow:
             encoding="utf-8",
         )
 
-        import video_clipper.source as source_module
-
         calls = []
         monkeypatch.setattr(
-            source_module, "download_window",
+            "mediafetch.stream.download_window",
             lambda *a, **kw: calls.append(1) or (media, 208.0, {}),
         )
         path, start, end = ensure_window(url, cfg, 210, until=345)
@@ -206,11 +203,10 @@ class TestPreviewWindow:
         downloaded = _make_video(windows_dir(cfg) / "x.mp4", seconds=2)
 
         import video_clipper.preview as preview_module
-        import video_clipper.source as source_module
 
         monkeypatch.setattr(
-            source_module, "download_window",
-            lambda source, cfg_, start, end, out_dir: (downloaded, start, {}),
+            "mediafetch.stream.download_window",
+            lambda cfg_, source, start, end, out_dir: (downloaded, start, {}),
         )
         monkeypatch.setattr(preview_module, "cached_stream", lambda source: {"duration": 30.0})
         _, start, end = ensure_window("https://youtu.be/SHORT", cfg, 29)
@@ -277,53 +273,69 @@ class TestPlaybackCopy:
 
 
 class TestStream:
-    """Кадр по ссылке без скачивания: берём прямую ссылку на поток."""
+    """Кадр по ссылке: обёртка клиппера над mediafetch.stream (отказы, замок, кэш)."""
 
     def _cfg(self, tmp_path):
         return _cfg(tmp_path)
 
+    @pytest.fixture(autouse=True)
+    def _clean_state(self, tmp_path, monkeypatch):
+        import video_clipper.preview as pv
+        from mediafetch import stream as mf_stream
+
+        monkeypatch.setenv("MEDIAFETCH_STATE_DIR", str(tmp_path / "mf-state"))
+        mf_stream._STREAM_CACHE.clear()
+        pv._STREAM_FAILURES.clear()
+        yield
+        mf_stream._STREAM_CACHE.clear()
+        pv._STREAM_FAILURES.clear()
+
+    @staticmethod
+    def _info(**extra):
+        base = {
+            "url": "https://cdn.example/x.mp4",
+            "duration": 63.0, "width": 360, "height": 450, "fps": 30.0,
+            "title": "Дефолты в России",
+            "http_headers": {"User-Agent": "Mozilla/5.0 test"},
+        }
+        base.update(extra)
+        return base
+
     def test_stream_info_reads_the_direct_link(self, tmp_path, monkeypatch):
-        import video_clipper.source as source_module
+        from mediafetch import stream as mf_stream
 
         monkeypatch.setattr(
-            source_module, "_ytdlp_extract",
-            lambda url, opts: {
-                "url": "https://cdn.example/x.mp4",
-                "duration": 63.0, "width": 360, "height": 450, "fps": 30.0,
-                "http_headers": {"User-Agent": "Mozilla/5.0 test"},
-            },
+            mf_stream, "ytdlp_extract",
+            lambda url, opts, download=False: self._info(),
         )
         url, meta = stream_info("https://youtu.be/STREAM1", self._cfg(tmp_path))
         assert url == "https://cdn.example/x.mp4"
         assert meta == {
             "duration": 63.0, "width": 360, "height": 450, "fps": 30.0,
-            "title": "", "user_agent": "Mozilla/5.0 test",
+            "title": "Дефолты в России", "user_agent": "Mozilla/5.0 test",
         }
 
     def test_stream_info_is_cached(self, tmp_path, monkeypatch):
-        import video_clipper.source as source_module
+        from mediafetch import stream as mf_stream
 
         calls = []
 
-        def fake(url, opts):
+        def fake(url, opts, download=False):
             calls.append(url)
-            return {"url": "https://cdn.example/y.mp4", "duration": 10.0}
+            return self._info()
 
-        monkeypatch.setattr(source_module, "_ytdlp_extract", fake)
+        monkeypatch.setattr(mf_stream, "ytdlp_extract", fake)
         cfg = self._cfg(tmp_path)
         stream_info("https://youtu.be/STREAM2", cfg)
         stream_info("https://youtu.be/STREAM2", cfg)
         assert len(calls) == 1
 
     def test_cached_stream_metadata_is_reused(self, tmp_path, monkeypatch):
-        import video_clipper.source as source_module
+        from mediafetch import stream as mf_stream
 
         monkeypatch.setattr(
-            source_module, "_ytdlp_extract",
-            lambda url, opts: {
-                "url": "https://cdn.example/z.mp4",
-                "duration": 3458.0, "width": 640, "height": 360, "fps": 25.0,
-            },
+            mf_stream, "ytdlp_extract",
+            lambda url, opts, download=False: self._info(duration=3458.0),
         )
         cfg = self._cfg(tmp_path)
         url = "https://youtu.be/STREAM4"
@@ -331,51 +343,21 @@ class TestStream:
         stream_info(url, cfg)
         assert cached_stream(url)["duration"] == 3458.0
 
-    def test_stream_addresses_survive_a_restart_and_a_bot_check(self, tmp_path, monkeypatch):
-        """Адрес потока кэшируется на диске: второй заказ не упирается в бот-чек."""
-        import video_clipper.source as source_module
-
-        cfg = self._cfg(tmp_path)
-
-        def ok(url, opts):
-            return {"url": "https://cdn.example/disk.mp4", "duration": 100.0,
-                    "width": 640, "height": 360, "fps": 25.0}
-
-        monkeypatch.setattr(source_module, "_ytdlp_extract", ok)
-        url = "https://youtu.be/DISK1"
-        stream_info(url, cfg)
-        cache_file = Path(cfg.cache_dir) / "streams.json"
-        assert cache_file.is_file(), "адрес должен лежать на диске"
-
-        # «перезапуск»: память пуста, а сайт отвечает бот-чеком
-        import video_clipper.preview as pv
-
-        pv._STREAM_CACHE.clear()
-
-        def bot_check(*args, **kwargs):
-            raise RuntimeError("ERROR: [youtube] X: Sign in to confirm you're not a bot")
-
-        monkeypatch.setattr(source_module, "_ytdlp_extract", bot_check)
-        got_url, meta = stream_info(url, cfg)
-        assert got_url == "https://cdn.example/disk.mp4"
-        assert meta["duration"] == 100.0
-
     def test_two_requests_for_one_source_extract_once(self, tmp_path, monkeypatch):
         """Две рамки просят поток одновременно — запрос к сайту должен быть один."""
         import threading
         import time
 
-        import video_clipper.source as source_module
+        from mediafetch import stream as mf_stream
 
         calls = []
 
-        def slow(url, opts):
+        def slow(url, opts, download=False):
             calls.append(1)
             time.sleep(0.2)
-            return {"url": "https://cdn.example/one.mp4", "duration": 10.0,
-                    "width": 320, "height": 180, "fps": 25.0}
+            return self._info()
 
-        monkeypatch.setattr(source_module, "_ytdlp_extract", slow)
+        monkeypatch.setattr(mf_stream, "ytdlp_extract", slow)
         cfg = self._cfg(tmp_path)
         results = []
         threads = [
@@ -389,36 +371,27 @@ class TestStream:
         assert len(calls) == 1, "второй поток берёт уже полученный адрес"
         assert len(results) == 2
 
-    def test_stream_metadata_carries_the_title(self, tmp_path, monkeypatch):
-        """Название ролика нужно для имени клипа, а не «window-38-90-7844»."""
-        import video_clipper.source as source_module
+    def test_failure_is_remembered_so_the_site_is_not_nudged_again(self, tmp_path, monkeypatch):
+        """Повторный запрос после бот-чека не дёргает сайт до конца паузы."""
+        from mediafetch import stream as mf_stream
 
-        monkeypatch.setattr(
-            source_module, "_ytdlp_extract",
-            lambda url, opts: {"url": "https://cdn.example/t.mp4", "duration": 100.0,
-                               "width": 640, "height": 360, "fps": 25.0,
-                               "title": "Дефолты в России"},
-        )
-        _, meta = stream_info("https://youtu.be/TITLE1", self._cfg(tmp_path))
-        assert meta["title"] == "Дефолты в России"
+        calls = []
 
-    def test_missing_small_format_falls_back_to_any(self, tmp_path, monkeypatch):
-        """«Requested format is not available» — не приговор: просим любой формат."""
-        import video_clipper.source as source_module
+        def bot(url, opts, download=False):
+            calls.append(1)
+            raise RuntimeError("Sign in to confirm you're not a bot")
 
-        seen = []
-
-        def fake(url, opts):
-            seen.append(opts.get("format"))
-            if opts.get("format"):
-                raise RuntimeError("ERROR: [youtube] X: Requested format is not available")
-            return {"url": "https://cdn.example/any.mp4", "duration": 45.0,
-                    "width": 1080, "height": 1920, "fps": 30.0}
-
-        monkeypatch.setattr(source_module, "_ytdlp_extract", fake)
-        url, meta = stream_info("https://youtu.be/FMT1", self._cfg(tmp_path))
-        assert url == "https://cdn.example/any.mp4"
-        assert seen[0] is not None and seen[1] is None, "второй заход — без ограничения формата"
+        monkeypatch.setattr(mf_stream, "ytdlp_extract", bot)
+        cfg = self._cfg(tmp_path)
+        url = "https://youtu.be/FAIL1"
+        with pytest.raises(RuntimeError):
+            stream_info(url, cfg)
+        first = len(calls)
+        assert first >= 1, "первый заход идёт в сеть"
+        with pytest.raises(RuntimeError, match="Sign in"):
+            stream_info(url, cfg)
+        assert len(calls) == first, "повторный запрос не дёргает сайт до конца паузы"
+        assert "Sign in" in stream_failure(url)
 
     def test_slow_cdn_gets_a_second_try_with_a_fresh_url(self, tmp_path, monkeypatch):
         """Медленный CDN — не приговор: второй заход берёт новый адрес потока."""
@@ -444,9 +417,11 @@ class TestStream:
         assert attempts[0] != attempts[1], "повтор должен идти по свежему адресу"
 
     def test_missing_link_is_an_error(self, tmp_path, monkeypatch):
-        import video_clipper.source as source_module
+        from mediafetch import stream as mf_stream
 
-        monkeypatch.setattr(source_module, "_ytdlp_extract", lambda url, opts: {"title": "x"})
+        monkeypatch.setattr(
+            mf_stream, "ytdlp_extract", lambda url, opts, download=False: {"title": "x"}
+        )
         with pytest.raises(RuntimeError, match="прямую ссылку"):
             stream_info("https://youtu.be/STREAM3", self._cfg(tmp_path))
 

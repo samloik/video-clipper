@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import re
 import subprocess
 import threading
@@ -14,7 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from .config import Config
+from .config import Config, mediafetch_config
 from .probe import MediaInfo, probe_media
 from .segments import Segment
 from .timecode import floor_ms, format_timecode
@@ -93,63 +92,6 @@ _META_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 META_TTL = 300.0
 
 
-def _base_opts(
-    cfg: Config,
-    height: int | None = None,
-    cancel_event: Any = None,
-    progress: Callable[[str, float | None, str], None] | None = None,
-) -> dict[str, Any]:
-    height = height or cfg.default_resolution
-    opts: dict[str, Any] = {
-        "format": f"bv*[height<={height}]+ba/b[height<={height}]/b",
-        "quiet": True,
-        "no_warnings": True,
-        "noprogress": True,
-        "merge_output_format": "mp4",
-        "restrictfilenames": False,
-        "noplaylist": True,
-        "retries": 3,
-        "socket_timeout": 30,
-        # n/sig-задачу YouTube решает JS-решатель yt-dlp; встроенный устаревает
-        # вместе с плеером и падает («addOnDisposeCallback is not a function»),
-        # после чего web/mweb молча остаются без форматов. Свежий решатель
-        # тянется с GitHub один раз и кэшируется рядом с yt-dlp.
-        "remote_components": ["ejs:github"],
-    }
-    if cfg.proxy:
-        opts["proxy"] = cfg.proxy
-    if cfg.cookies:
-        cookies = Path(cfg.cookies).expanduser()
-        if cookies.is_file():
-            opts["cookiefile"] = str(cookies)
-    hooks = []
-    if cancel_event is not None:
-        # yt-dlp calls the hook while downloading: raising aborts the transfer.
-        def _cancel_hook(_progress: dict[str, Any]) -> None:
-            if cancel_event.is_set():
-                raise RuntimeError("остановлено пользователем")
-
-        hooks.append(_cancel_hook)
-    if progress is not None:
-        def _progress_hook(status: dict[str, Any]) -> None:
-            state = status.get("status")
-            if state == "downloading":
-                done = float(status.get("downloaded_bytes") or 0)
-                total = float(status.get("total_bytes") or status.get("total_bytes_estimate") or 0)
-                fraction = done / total if total else None
-                detail = f"{done / 1048576:.1f} МБ"
-                if total:
-                    detail += f" из {total / 1048576:.1f} МБ"
-                progress("download", fraction, detail)
-            elif state == "finished":
-                progress("download", 1.0, "")
-
-        hooks.append(_progress_hook)
-    if hooks:
-        opts["progress_hooks"] = hooks
-    return opts
-
-
 def fetch_metadata(source: str, cfg: Config, ttl: float = META_TTL) -> dict[str, Any]:
     """Title and duration without downloading media. Returns {} on failure.
 
@@ -173,13 +115,6 @@ def fetch_metadata(source: str, cfg: Config, ttl: float = META_TTL) -> dict[str,
     return meta
 
 
-# Прямое скачивание участка: yt-dlp с --download-sections тянет его через ffmpeg
-# с накладными расходами, а на медленном прокси это минуты. ffmpeg по прямой
-# ссылке CDN берёт только нужные байты (HTTP Range) — на живом ролике 30 с
-# скачались за 5 с вместо 170.
-WINDOW_PAD = 6.0        # запас перед началом: первый кадр должен быть ключевым
-WINDOW_TAIL = 2.0
-MAX_WINDOW_SECONDS = 30 * 60
 SECTION_TIMEOUT = 600.0  # потолок на один участок: 10 минут канала с запасом
 
 
@@ -194,55 +129,6 @@ def _first_time(path: Path, ffprobe_path: str | None = None) -> float | None:
         return float(out.stdout.strip().split(",")[0])
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-
-
-def download_window(
-    url: str, cfg: Config, start: float, end: float, out_dir: Path
-) -> tuple[Path, float, dict[str, Any]]:
-    """Скачать один участок прямо из потока: ffmpeg + Range, без yt-dlp-секций."""
-    from .httpproxy import HttpBridge
-    from .preview import stream_info
-
-    stream_url, meta = stream_info(url, cfg)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"window-{int(start)}-{int(end)}-{os.getpid()}.mp4"
-    begin = max(0.0, start - WINDOW_PAD)
-    stop = end + WINDOW_TAIL
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-copyts"]
-    if meta.get("user_agent"):
-        cmd += ["-user_agent", meta["user_agent"]]
-    cmd += ["-ss", f"{begin:.3f}", "-i", stream_url, "-to", f"{stop:.3f}",
-            "-c", "copy", str(out)]
-
-    bridge = None
-    saved = {k: os.environ.get(k) for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")}
-    try:
-        if cfg.proxy:
-            bridge = HttpBridge(cfg.proxy)
-            bridge_url = bridge.start()
-            for key in saved:
-                os.environ[key] = bridge_url
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=SECTION_TIMEOUT)
-    finally:
-        for key, value in saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-        if bridge is not None:
-            bridge.stop()
-
-    if result.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
-        raise RuntimeError((result.stderr or "ffmpeg не отдал файл").strip()[:200])
-    offset = _first_time(out, cfg.ffprobe_path)
-    if offset is None:
-        offset = begin
-
-    # Файл сохранён с -copyts: его метки начинаются с offset (ключевой кадр до
-    # запрошенного начала). Пересобирать его не нужно — ffmpeg с -ss считает время
-    # от start_time, поэтому сдвиг «начало − offset» попадает точно
-    # (проверено сравнением кадров: SSIM 0.95).
-    return out, float(offset), meta
 
 
 def prepare_source(
@@ -433,27 +319,11 @@ def shift_segments(segments: list[Segment], offset: float) -> list[Segment]:
     return [Segment(s.start - offset, s.end - offset, s.name) for s in segments]
 
 
-def _mediafetch_config(cfg: Config):
-    """Настройки mediafetch из конфига клиппера: прокси и cookies проекта главнее."""
-    from mediafetch.config import load_config as mf_load_config
-
-    mf_cfg = mf_load_config()
-    cookies = Path(cfg.cookies).expanduser() if cfg.cookies else None
-    if cookies is not None and not cookies.is_file():
-        log.warning("Файл cookies не найден, продолжаю без него: %s", cfg.cookies)
-        cookies = None
-    return replace(
-        mf_cfg,
-        proxy=cfg.proxy or "",
-        cookies_path=str(cookies) if cookies is not None else None,
-    )
-
-
 def _metadata_mf(url: str, cfg: Config, ttl: float = META_TTL) -> dict[str, Any]:
     """Метаданные через mediafetch; кладём в общий кэш клиппера (_META_CACHE)."""
     from mediafetch import fetch as mf_fetch
 
-    meta = mf_fetch.metadata(url, _mediafetch_config(cfg), ttl=ttl) or {}
+    meta = mf_fetch.metadata(url, mediafetch_config(cfg), ttl=ttl) or {}
     if meta.get("duration"):
         _META_CACHE[url] = (time.time(), meta)
     return meta
@@ -577,7 +447,7 @@ def _download(
     cache_dir = cfg.cache_dir
     cache_dir.mkdir(parents=True, exist_ok=True)
     height = cfg.default_resolution
-    mf_cfg = _mediafetch_config(cfg)
+    mf_cfg = mediafetch_config(cfg)
 
     def report(fraction: float | None, text: str = "") -> None:
         if cancel_event is not None and cancel_event.is_set():
@@ -787,13 +657,6 @@ def note_challenge(seconds: float = CHALLENGE_COOLDOWN_SECONDS) -> float:
 def clear_challenge() -> None:
     global _challenge_until
     _challenge_until = 0.0
-
-
-def _ytdlp_extract(url: str, opts: dict[str, Any]) -> dict[str, Any]:
-    import yt_dlp
-
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        return ydl.extract_info(url, download=True)
 
 
 # YouTube's challenge, not a cookie problem: it is IP-based and comes and goes.

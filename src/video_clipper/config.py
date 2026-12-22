@@ -224,3 +224,25 @@ def apply_retention_override(cfg: Config) -> None:
 
 # старое имя — для совместимости с кодом, который уже импортирует приватную версию
 _apply_retention_override = apply_retention_override
+
+
+def mediafetch_config(cfg: Config):
+    """Настройки mediafetch из конфига клиппера: прокси и cookies проекта главнее.
+
+    Общий слой (mediafetch) читает своё состояние из ~/.config/mediafetch; здесь
+    подменяем только то, что клиппер задаёт сам, чтобы оба слоя ходили одним путём.
+    """
+    from dataclasses import replace
+
+    from mediafetch.config import load_config as mf_load_config
+
+    mf_cfg = mf_load_config()
+    cookies = Path(cfg.cookies).expanduser() if cfg.cookies else None
+    if cookies is not None and not cookies.is_file():
+        log.warning("Файл cookies не найден, продолжаю без него: %s", cfg.cookies)
+        cookies = None
+    return replace(
+        mf_cfg,
+        proxy=cfg.proxy or "",
+        cookies_path=str(cookies) if cookies is not None else None,
+    )

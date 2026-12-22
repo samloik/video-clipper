@@ -25,11 +25,9 @@ log = logging.getLogger(__name__)
 
 FRAME_TIMEOUT = 25
 STREAM_FRAME_TIMEOUT = 22  # один заход за кадром из потока; всего их два
-STREAM_FORMAT = "bv*[height<=480]/b[height<=480]/bv*/b"
 # Сколько всего ждём кадр по ссылке (поток + страховочный участок), секунды:
 # человек не должен смотреть на вертушку дольше минуты
 FRAME_TOTAL_BUDGET = 45.0
-STREAM_TTL = 600
 
 # Кадры кэшируем: при быстром перелистывании границы один и тот же кадр
 # запрашивается повторно, а вытащить его из потока — секунды и лишняя нагрузка.
@@ -116,7 +114,12 @@ UNAVAILABLE_SIGNS = (
 def unavailable_video(exc: BaseException | str) -> bool:
     """Сайт говорит, что видео нет/оно закрыто — повторять бессмысленно."""
     text = (exc if isinstance(exc, str) else str(exc)).lower()
-    return any(sign in text for sign in UNAVAILABLE_SIGNS)
+    if any(sign in text for sign in UNAVAILABLE_SIGNS):
+        return True
+    # mediafetch.stream отдаёт «недоступно» уже по-русски, с человеческим текстом
+    from mediafetch.ladder import is_terminal
+
+    return is_terminal(text) or "видео недоступно" in text
 
 
 def link_problem(source: str) -> str:
@@ -250,8 +253,8 @@ def ensure_window(
 def _download_window(
     source: str, cfg: Config, seconds: float, until, progress=None, deadline=None
 ):
-    """Скачать участок для кадров: сначала прямой Range, потом yt-dlp."""
-    from .source import download_window
+    """Скачать участок для кадров: прямой Range по ссылке CDN (ffmpeg)."""
+    from mediafetch import stream as mf_stream
 
     # Длительность берём только из уже добытого — лишний поход в сеть здесь
     # стоит десятки секунд, а окно и без неё качается нормально.
@@ -277,7 +280,7 @@ def _download_window(
     length = 0.0
     try:
         # Прямой Range-запрос: на живом ролике 40 с видео — 5 с вместо минут
-        path, offset, _meta = download_window(source, cfg, start, end, folder)
+        path, offset, _meta = mf_stream.download_window(_mf_cfg(cfg), source, start, end, folder)
         length = float(probe_media(path).get("duration") or 0.0)
     except Exception as exc:  # noqa: BLE001 - быстрый путь не вышел
         # Предпросмотр — не место для медленного yt-dlp: его запасная загрузка
@@ -329,7 +332,6 @@ def resolve_for_time(source: str, cfg: Config, seconds: float):
     return None
 
 
-_STREAM_CACHE: dict[str, tuple[float, str, dict]] = {}
 # Две вкладки-рамки просят кадры одновременно. Если пускать их наперегонки,
 # они душат друг друга на прокси и обе не успевают: берём по одному.
 _STREAM_LOCKS: dict[str, threading.Lock] = {}
@@ -355,50 +357,6 @@ def _source_lock(source: str) -> threading.Lock:
         return lock
 
 
-def _stream_cache_file(cfg: Config):
-    return Path(cfg.cache_dir).expanduser() / "streams.json"
-
-
-def _load_disk_stream(source: str, cfg: Config) -> tuple[str, dict] | None:
-    """Адрес потока, добытый прошлым запуском: сайт второй раз не дёргаем."""
-    path = _stream_cache_file(cfg)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    entry = data.get(source_key(source))
-    if not isinstance(entry, dict):
-        return None
-    if time.time() - float(entry.get("ts") or 0) >= STREAM_TTL:
-        return None
-    url = entry.get("url")
-    meta = entry.get("meta")
-    if not url or not isinstance(meta, dict):
-        return None
-    return str(url), dict(meta)
-
-
-def _save_disk_stream(source: str, url: str, meta: dict, cfg: Config) -> None:
-    path = _stream_cache_file(cfg)
-    data: dict = {}
-    source = source_key(source)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    now = time.time()
-    data = {k: v for k, v in data.items()
-            if isinstance(v, dict) and now - float(v.get("ts") or 0) < STREAM_TTL}
-    data[source] = {"ts": now, "url": url, "meta": meta}
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
-
-
 _STREAM_FAILURES: dict[str, tuple[float, str]] = {}
 STREAM_FAILURE_TTL = 180.0
 
@@ -411,109 +369,38 @@ def stream_failure(source: str) -> str:
     return entry[1]
 
 
+def _mf_cfg(cfg: Config):
+    from .config import mediafetch_config
+
+    return mediafetch_config(cfg)
+
+
 def stream_info(source: str, cfg: Config) -> tuple[str, dict]:
     """Прямая ссылка на поток: кадр можно взять без скачивания файла.
 
-    Сайт отдаёт временный URL на CDN; он живёт ограниченное время, поэтому
-    кэшируем недолго — в памяти и на диске (второй заказ того же ролика
-    не должен снова попадать под бот-чек).
+    Сами ссылки, лестницу клиентов и кэш (10 мин, память + streams.json) ведёт
+    mediafetch.stream — один источник правды для всех проектов. Здесь остаются
+    только два свойства клиппера: короткий кэш отказов (чтобы не будить сайт
+    повторным запросом) и замок «по одному запросу на ролик».
     """
     known = stream_failure(source)
     if known:
         raise RuntimeError(known)
+    from mediafetch import stream as mf_stream
+
     with _source_lock(source):
         try:
-            return _stream_info_locked(source, cfg)
+            return mf_stream.stream_info(source, _mf_cfg(cfg))
         except Exception as exc:
-            saved = _load_disk_stream(source, cfg)
-            if saved is None:
-                _STREAM_FAILURES[source] = (time.time() + STREAM_FAILURE_TTL, str(exc))
-                raise
-            log.info("Сайт не отдал поток — беру адрес из прошлого запроса")
-            _STREAM_CACHE[source_key(source)] = (time.time(), saved[0], saved[1])
-            return saved
-
-
-def _stream_info_locked(source: str, cfg: Config) -> tuple[str, dict]:
-    cached = _STREAM_CACHE.get(source_key(source))
-    if cached and time.time() - cached[0] < STREAM_TTL:
-        return cached[1], cached[2]
-    from .source import _base_opts, _ytdlp_extract
-
-    base = _base_opts(cfg, min(cfg.default_resolution, 480), None, None)
-    base = {
-        **base,
-        "skip_download": True,
-        # сначала видеодорожка, потом что угодно: для кадра звук не нужен
-        "format": STREAM_FORMAT,
-        "socket_timeout": 8,
-        # Это проба ради адреса потока, а не загрузка: внутренние повторы yt-dlp
-        # превращали «формат недоступен» в минуту ожидания на каждую попытку.
-        "retries": 0,
-        "extractor_retries": 0,
-        "fragment_retries": 0,
-    }
-    # Один клиент за попытку. Перебор клиентов подряд злит YouTube: каждый лишний
-    # запрос повышает шанс бот-чека. mweb отвечает прогрессивным 360p; запасной —
-    # android_vr (замер 12.12.2026: 3.7 с против «Requested format is not available»
-    # у android на том же ролике).
-    info: dict = {}
-    last_error: Exception | None = None
-    for index, client in enumerate(("mweb", "android_vr")):
-        # У части клиентов нет форматов ниже 480p — тогда просим «лучший доступный»,
-        # иначе yt-dlp отвечает «Requested format is not available» и кадра нет
-        for fmt in (STREAM_FORMAT, None):
-            opts = dict(base)
-            opts["extractor_args"] = {"youtube": {"player_client": [client]}}
-            if fmt:
-                opts["format"] = fmt
-            else:
-                opts.pop("format", None)
-            if index and fmt is STREAM_FORMAT:
-                time.sleep(2)
-            try:
-                info = _ytdlp_extract(source, opts) or {}
-            except Exception as exc:  # noqa: BLE001 - причина уйдёт наверх
-                last_error = exc
-                log.info("Поток через %s (%s) не получен: %s", client, fmt or "любой", str(exc)[:110])
-                if "Requested format is not available" in str(exc):
-                    continue
-                if unavailable_video(exc):
-                    # приватное/удалённое видео: другие клиенты и форматы не помогут
-                    raise
-                break
-            if info.get("url"):
-                break
-        if info.get("url"):
-            break
-    if not info.get("url") and last_error is not None:
-        raise last_error
-    url = info.get("url")
-    if not url:
-        raise RuntimeError("сайт не отдал прямую ссылку на поток")
-    meta = {
-        "duration": float(info.get("duration") or 0.0),
-        "width": int(info.get("width") or 0),
-        "height": int(info.get("height") or 0),
-        "fps": float(info.get("fps") or 0.0),
-        # Название нужно для имени файла: без него клип назывался
-        # «window-38-90-7844» — именем временного участка
-        "title": str(info.get("title") or ""),
-        # CDN отдаёт видео только своему клиенту: с чужим User-Agent ffmpeg
-        # получает пустой поток — это проверено на живом ролике
-        "user_agent": (info.get("http_headers") or {}).get("User-Agent", ""),
-    }
-    _STREAM_CACHE[source_key(source)] = (time.time(), url, meta)
-    _save_disk_stream(source, url, meta, cfg)
-    return url, meta
+            _STREAM_FAILURES[source] = (time.time() + STREAM_FAILURE_TTL, str(exc))
+            raise
 
 
 def cached_stream(source: str) -> dict:
     """Метаданные потока, если их уже добыли (без обращения к сайту)."""
-    entry = _STREAM_CACHE.get(source_key(source))
-    if not entry or time.time() - entry[0] >= STREAM_TTL:
-        return {}
-    return dict(entry[2])
+    from mediafetch import stream as mf_stream
+
+    return mf_stream.cached_stream(source)
 
 
 def grab_stream_frame(source: str, cfg: Config, seconds: float, width: int = 480) -> bytes:
@@ -559,7 +446,9 @@ def grab_stream_frame(source: str, cfg: Config, seconds: float, width: int = 480
     frame = _attempt()
     if not frame:
         # запрос мог просто не успеть — обновляем адрес и пробуем второй раз
-        _STREAM_CACHE.pop(source_key(source), None)
+        from mediafetch import stream as mf_stream
+
+        mf_stream.forget_stream(source, _mf_cfg(cfg))
         log.info("Кадр из потока не пришёл с первого раза, повторяю: %s", source[:60])
         frame = _attempt()
     return frame

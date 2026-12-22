@@ -643,16 +643,17 @@ class TestUnavailableVideo:
         assert not unavailable_video("Requested format is not available")
 
     def test_no_second_client_for_a_dead_video(self, cfg, monkeypatch):
-        import video_clipper.source as source_module
+        from mediafetch import stream as mf_stream
+
         from video_clipper.preview import stream_info
 
         calls = []
 
-        def fail(url, opts):
+        def fail(url, opts, download=False):
             calls.append(opts.get("extractor_args"))
             raise RuntimeError("ERROR: [youtube] X: This video is unavailable")
 
-        monkeypatch.setattr(source_module, "_ytdlp_extract", fail)
+        monkeypatch.setattr(mf_stream, "ytdlp_extract", fail)
         with pytest.raises(RuntimeError):
             stream_info("https://youtu.be/DEAD1", cfg)
         assert len(calls) == 1, "после «недоступно» других клиентов не пробуем"
