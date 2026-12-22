@@ -337,7 +337,12 @@ class Telegram:
                 body = json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as exc:
             raise TelegramError(f"{method}: HTTP {exc.code} {exc.read()[:200]!r}") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        # Туннель до Telegram через SOCKS рвётся молча: прокси закрывает соединение
+        # посреди ответа (RemoteDisconnected, IncompleteRead), иногда приходит
+        # обрезанный JSON. Раньше это вылетало мимо TelegramError, роняло цикл
+        # getUpdates и systemd перезапускал бота (6 рестартов за сутки 22.12.2026).
+        except (urllib.error.URLError, TimeoutError, OSError,
+                http.client.HTTPException, ValueError) as exc:
             raise TelegramError(f"{method}: {exc}") from exc
         if not body.get("ok"):
             raise TelegramError(f"{method}: {body.get('description')}")

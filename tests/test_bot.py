@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import os
 import threading
 import time
@@ -1397,3 +1398,37 @@ class TestClipForBotRoundedEnd:
             botmod.clip_for_bot(
                 "https://youtu.be/x", [Segment(285.0, 400.0)], False, _cfg(tmp_path)
             )
+
+
+class TestTelegramTransport:
+    """Обрыв SOCKS-туннеля до Telegram — не повод ронять цикл опроса."""
+
+    @staticmethod
+    def _bot(exc):
+        from video_clipper.bot import Telegram
+
+        bot = Telegram("token")
+
+        class Opener:
+            def open(self, req, timeout=None):
+                raise exc
+
+        bot._opener = Opener()
+        return bot
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            ConnectionResetError("connection reset by peer"),
+            TimeoutError("timed out"),
+            http.client.IncompleteRead(b"{"),
+        ],
+    )
+    def test_transport_drop_becomes_telegram_error(self, exc):
+        with pytest.raises(TelegramError):
+            self._bot(exc).call("getUpdates", {"timeout": 0})
+
+    def test_truncated_json_becomes_telegram_error(self):
+        with pytest.raises(TelegramError):
+            self._bot(ValueError("Expecting value")).call("getMe")
