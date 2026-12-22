@@ -46,7 +46,7 @@ video-clipper video.mp4 --range 0:10-0:25 --vertical
 # вертикально с размытым фоном вместо обрезки
 video-clipper "https://youtu.be/ID" --range 1:00-1:20 --blur
 
-# веб-GUI на 127.0.0.1:8765
+# веб-GUI (0.0.0.0:8766 по умолчанию)
 video-clipper-gui
 # или
 video-clipper --gui
