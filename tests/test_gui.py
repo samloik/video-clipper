@@ -21,6 +21,20 @@ from video_clipper.gui import create_server, default_clipper
 from video_clipper.segments import Segment
 
 
+@pytest.fixture(autouse=True)
+def _isolate_jobs():
+    """JOBS — модульный глобал: «running» из прошлого теста даёт 409 на /api/sweep.
+
+    Поймано 22.12.2026 под pytest-xdist: задание предыдущего теста в том же
+    процессе ещё числилось бегущим, и уборка отвечала «Идёт нарезка».
+    """
+    from video_clipper import gui as gui_module
+
+    gui_module.JOBS.clear()
+    yield
+    gui_module.JOBS.clear()
+
+
 @pytest.fixture()
 def cfg(tmp_path):
     conf = _clean_config().with_overrides(
