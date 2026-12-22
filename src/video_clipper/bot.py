@@ -54,7 +54,7 @@ from .source import (
     resolve_open_ends_after_download,
 )
 from .storage import describe, sweep
-from .timecode import floor_ms, format_moment, format_retention, human_duration, human_timecode
+from .timecode import floor_ms, format_retention, human_duration, human_timecode
 
 log = logging.getLogger("video_clipper")
 
@@ -151,8 +151,8 @@ def _short_name(name: str, limit: int = 30) -> str:
 
 def build_status(cfg: Config, chat_id: int) -> str:
     """Короткая сводка для чата: что лежит, когда исчезнет, сколько места."""
-    from .storage import describe, free_mb, total_mb
-    from .timecode import format_moment, format_retention, human_duration
+    from .storage import free_mb, total_mb
+    from .timecode import format_retention, human_duration
 
     now = time.time()
     lines: list[str] = []
@@ -248,7 +248,7 @@ HELP = (
     "Видео можно прислать файлом (до 20 МБ) — таймкоды пиши в подписи.\n"
     "/new — начать с чистого листа, /clean — только удалить файлы, /status — что на машине.\n"
     "/time 1:30 — сколько хранить файлы (по умолчанию 30 мин).\n"
-    f"Файлы удаляются автоматически через {{minutes}} мин тишины."
+    "Файлы удаляются автоматически через {minutes} мин тишины."
 )
 
 

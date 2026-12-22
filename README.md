@@ -260,11 +260,17 @@ https://youtu.be/ID 0:05 0:12 fast
 `--json-report report.json` пишет по каждой нарезке: путь, начало, конец, фактическую
 длительность, режим и размер, плюс итоги по прогону.
 
-## Тесты
+## Тесты и проверки
 
 ```bash
-.venv/bin/python -m pytest tests/ -q
+make check      # ruff + тесты в 4 процесса (~4 мин)
+make test       # полный прогон в один процесс (~5.5 мин)
+make cov        # покрытие с порогом 75% (pyproject: [tool.coverage.report])
+make lint       # только линтер
 ```
+
+Обычный запуск без make: `.venv/bin/python -m pytest tests/ -q`.
+Dev-зависимости (pytest, pytest-xdist, pytest-cov, ruff) — в `pip install -e ".[dev]"`.
 
 Загрузка (полный файл и участок) идёт через общий слой `mediafetch`
 (`mediafetch.fetch`): лестница клиентов YouTube, общие cookies, прокси netgate, докачка

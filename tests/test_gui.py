@@ -1729,7 +1729,7 @@ class TestGuiHints:
         assert "Вместо «-»" not in PAGE
 
     def test_hints_do_not_promize_removed_controls(self):
-        from video_clipper.gui import GUI_HELP, PAGE
+        from video_clipper.gui import GUI_HELP
 
         assert "Кнопки 15 с" not in GUI_HELP
         assert "Кнопка «до конца»" not in GUI_HELP
@@ -1985,8 +1985,6 @@ class TestServiceEndpoints:
         assert "Очистить" in text
 
     def test_job_gets_a_time_estimate_before_any_work(self, server_factory, tmp_path):
-        seen = {}
-
         def clipper(source, segments, fast, cfg, progress=None, vertical=False, layout="crop"):
             return []
 

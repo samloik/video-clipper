@@ -16,8 +16,6 @@ from .cut import (
     vertical_name,
 )
 from .segments import (
-    has_open_ends,
-    resolve_open_ends,
     Segment,
     build_segments,
     clip_filename,
@@ -166,7 +164,7 @@ def _segment_subtitles(
     cues, shown: Segment, out_path: Path, out_dir: Path, cfg: Config
 ) -> Path | None:
     """Временный .srt ровно под этот отрезок: реплики сдвинуты к нулю."""
-    from .subtitles import SubtitleError, cues_for_segment, render_srt
+    from .subtitles import cues_for_segment, render_srt
 
     try:
         picked = cues_for_segment(cues, shown.start, shown.end)

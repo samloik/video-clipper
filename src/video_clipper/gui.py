@@ -41,10 +41,9 @@ from .preview import (
     ensure_window,
     find_window,
     grab_frame,
-    FRAME_TOTAL_BUDGET,
+    FRAME_TOTAL_BUDGET,  # noqa: F401 — реэкспорт: тест сверяет бюджет кадров с preview
     grab_stream_frame,
     link_problem,
-    local_source,
     probe_media,
     resolve_for_time,
     stream_info,
@@ -3110,7 +3109,6 @@ def make_handler(
                         self._serve_media(local, {"X-Source-Offset": f"{offset:.3f}"})
                         return
                     if source.startswith(("http://", "https://")):
-                        began = time.monotonic()
                         frame = cached_frame(source, wanted, frame_width)
                         reason = ""
                         approx = False

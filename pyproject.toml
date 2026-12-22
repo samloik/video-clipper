@@ -20,7 +20,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = [
+    "pytest>=8.0",
+    "pytest-xdist>=3.5",
+    "pytest-cov>=5.0",
+    "ruff>=0.6",
+]
 
 [project.scripts]
 video-clipper = "video_clipper.cli:main"
@@ -33,3 +38,24 @@ packages = ["src/video_clipper"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.ruff.lint]
+# Базовый набор pyflakes/pycodestyle-ошибок: ловит неиспользуемые импорты и
+# неопределённые имена, не споря со стилем существующего кода.
+select = ["E4", "E7", "E9", "F"]
+
+[tool.coverage.run]
+source = ["video_clipper"]
+branch = false
+
+[tool.coverage.report]
+# Замер 22.12.2026: 79% (4807 строк, 1013 непокрытых). Порог — с запасом вниз,
+# чтобы новые правки не просаживали покрытие незаметно.
+fail_under = 75
+skip_covered = true
+skip_empty = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "pragma: no cover",
+]

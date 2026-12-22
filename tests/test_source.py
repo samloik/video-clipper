@@ -175,7 +175,7 @@ class TestChallengeCooldown:
     def test_cooldown_expires(self, tmp_path):
         from video_clipper import source as source_module
 
-        cfg = _clean_config().with_overrides(cache_dir=tmp_path / "cache")
+        _clean_config().with_overrides(cache_dir=tmp_path / "cache")
         source_module.note_challenge(0.01)
         time.sleep(0.05)
         assert source_module.challenge_until() < time.time()

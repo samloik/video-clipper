@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 
 from video_clipper.cut import (
     build_ffmpeg_command,

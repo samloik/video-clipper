@@ -975,7 +975,6 @@ class TestFastButton:
         return {"id": "cb1", "data": data, "message": {"chat": {"id": 1}, "message_id": 5}}
 
     def test_recut_uses_copy_mode(self, tmp_path, monkeypatch):
-        import video_clipper.bot as botmod
         from video_clipper.bot import JOBS, handle_callback
 
         source = tmp_path / "src.mp4"
@@ -1244,7 +1243,7 @@ class TestControls:
 
         botmod.LAST_REQUESTS.clear()
         handle_message(
-            bot := FakeBot(),
+            FakeBot(),
             _cfg(tmp_path),
             {"chat": {"id": 1}, "text": "https://youtu.be/x"},
             clipper=make_clipper(tmp_path),
