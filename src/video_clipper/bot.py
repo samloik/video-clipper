@@ -458,7 +458,8 @@ class Telegram:
         path = Path(path)
         boundary = uuid.uuid4().hex
         mime = mimetypes.guess_type(path.name)[0] or "video/mp4"
-        fields = {"chat_id": str(chat_id), "caption": caption[:1024], "supports_streaming": "true"}
+        fields = {"chat_id": str(chat_id), "caption": caption[:1024],
+                  "supports_streaming": "true", "parse_mode": "HTML"}
         if reply_markup:
             fields["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
         chunks: list[bytes] = []
@@ -884,12 +885,32 @@ def _plural(count: int, one: str, few: str, many: str) -> str:
     return many
 
 
+def source_link_html(source: str, start: float | None = None) -> str:
+    """Ссылка «#источник» в подписи: на ролик, с таймкодом отрезка, если он есть."""
+    url = str(source or "").strip()
+    href = url
+    if start is not None:
+        try:
+            sec = int(float(start))
+        except (TypeError, ValueError):
+            sec = 0
+        if sec > 0:
+            low = url.lower()
+            if "youtu.be/" in low or "youtube.com/" in low:
+                href = f"{url}&t={sec}" if "?" in url else f"{url}?t={sec}"
+            else:
+                href = f"{url}#t={sec}"
+    return f'<a href="{html_lib.escape(href, quote=True)}">#источник</a>'
+
+
 def clip_caption(title: str, source: str, segment: Segment, duration: float) -> str:
-    """«Название ролика - ссылка - <00:00:00–00:00:12> - 12.08 с»."""
+    """HTML-подпись: «Название - #источник - <00:00:00–00:00:12> - 12.08 с»."""
     name = (title or "").strip() or "видео"
     if len(name) > 70:
         name = name[:69].rstrip() + "…"
-    return f"{name} - {source} - <{segment.label}> - {duration:.2f} с"
+    label = html_lib.escape(str(segment.label))
+    return (f"{html_lib.escape(name)} - {source_link_html(source, segment.start)} - "
+            f"&lt;{label}&gt; - {duration:.2f} с")
 
 
 # Rough speed model, calibrated on the real runs of this bot (720p, SOCKS proxy):

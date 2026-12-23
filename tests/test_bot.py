@@ -1007,7 +1007,8 @@ class TestFastButton:
         bot = FakeBot()
         handle_callback(bot, _cfg(tmp_path), self._callback())
         assert len(bot.videos) == 1
-        assert "<00:00:10–00:00:11>" in bot.videos[0][2]
+        assert "&lt;00:00:10–00:00:11&gt;" in bot.videos[0][2]
+        assert '<a href="https://youtu.be/x?t=10">#источник</a>' in bot.videos[0][2]
         assert "без перекодирования" in " ".join(text for _, text in bot.messages)
         assert bot.videos[0][1].name.endswith("-fast.mp4")
         assert any("Готово" in text for _, text in bot.messages)
@@ -1135,12 +1136,23 @@ class TestEstimate:
 class TestClipCaption:
     def test_format_is_title_link_timecodes_duration(self):
         caption = clip_caption("Ограбление века", "https://youtu.be/ID", Segment(0, 12), 12.08)
-        assert caption == "Ограбление века - https://youtu.be/ID - <00:00:00–00:00:12> - 12.08 с"
+        assert caption == ("Ограбление века - <a href=\"https://youtu.be/ID\">#источник</a>"
+                           " - &lt;00:00:00–00:00:12&gt; - 12.08 с")
+
+    def test_link_carries_clip_start_timecode(self):
+        caption = clip_caption("Ролик", "https://www.youtube.com/watch?v=abc", Segment(95, 100), 5.0)
+        assert '<a href="https://www.youtube.com/watch?v=abc&amp;t=95">#источник</a>' in caption
+        other = clip_caption("Ролик", "https://kinescope.io/x/", Segment(10, 20), 10.0)
+        assert '<a href="https://kinescope.io/x/#t=10">#источник</a>' in other
+
+    def test_title_is_html_escaped(self):
+        caption = clip_caption("A <b> & B", "https://youtu.be/ID", Segment(0, 12), 12.0)
+        assert caption.startswith("A &lt;b&gt; &amp; B - ")
 
     def test_long_title_is_trimmed(self):
         caption = clip_caption("я" * 100, "https://youtu.be/ID", Segment(0, 12), 12.0)
         assert caption.startswith("я" * 69 + "…")
-        assert "<00:00:00–00:00:12>" in caption
+        assert "&lt;00:00:00–00:00:12&gt;" in caption
 
     def test_missing_title_falls_back(self):
         assert clip_caption("", "https://youtu.be/ID", Segment(5, 7), 2.0).startswith("видео - ")
@@ -1151,7 +1163,7 @@ class TestClipCaption:
                        clipper=make_clipper(tmp_path))
         assert bot.videos, "видео должно уйти"
         caption = bot.videos[0][2]
-        assert caption.endswith("<00:00:00–00:00:12> - 12.00 с")
+        assert caption.endswith("&lt;00:00:00–00:00:12&gt; - 12.00 с")
 
 
 class TestDescribeRequest:
