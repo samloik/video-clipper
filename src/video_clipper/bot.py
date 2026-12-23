@@ -117,6 +117,35 @@ https://youtu.be/ID 0:10-0:20; 2:00=45 fast</pre>
 
 
 
+COMMANDS = [
+    {"command": "info", "description": "Памятка: ссылка, таймкоды, флаги"},
+    {"command": "status", "description": "Файлы, сроки удаления, диск"},
+    {"command": "time", "description": "Срок хранения файлов: /time 1:30"},
+    {"command": "stop", "description": "Прервать текущую нарезку"},
+    {"command": "resume", "description": "Повторить последний запрос"},
+    {"command": "new", "description": "Забыть запрос и очистить"},
+    {"command": "clean", "description": "Удалить только файлы"},
+    {"command": "id", "description": "Показать chat_id"},
+]
+SHORT_DESCRIPTION = "Нарезка видео по таймкодам: ссылка + отрезок → готовый клип."
+DESCRIPTION = (
+    "Пришлите ссылку на видео и отрезок (0:10-0:20), можно с флагами fast, "
+    "вертикально, субтитры — верну готовый клип. Идущую нарезку можно поставить на "
+    "паузу, продолжить или отменить кнопками под прогрессом."
+)
+
+
+def setup_menu(bot) -> None:
+    """Меню команд, кнопка «Меню» и описание бота — один раз при старте."""
+    try:
+        bot.call("setMyCommands", {"commands": COMMANDS})
+        bot.call("setChatMenuButton", {"menu_button": {"type": "commands"}})
+        bot.call("setMyDescription", {"description": DESCRIPTION})
+        bot.call("setMyShortDescription", {"short_description": SHORT_DESCRIPTION})
+    except Exception as exc:  # noqa: BLE001 - меню не должно мешать старту
+        log.warning("меню команд не обновилось: %s", exc)
+
+
 def lan_ip() -> str:
     """Адрес машины в домашней сети (для ссылки на GUI)."""
     import socket as _socket
@@ -1715,6 +1744,7 @@ def run_bot(config_path: str | None = None, token_file: Path | None = None) -> i
     bot = Telegram(token, proxy_url=cfg.proxy)
     me = bot.call("getMe")
     log.info("Бот @%s запущен, хранение %d мин", me.get("username"), cfg.retention_minutes)
+    setup_menu(bot)
     print(f"video-clipper-bot: @{me.get('username')}, retention {cfg.retention_minutes} мин")
 
     offset: int | None = None
