@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import json
 import os
 import threading
 import time
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import video_clipper.bot as botmod
 from video_clipper.bot import (
     ProgressReporter,
     TelegramError,
@@ -507,7 +509,7 @@ class TestProgress:
         bot = FakeBot()
         reporter = ProgressReporter(bot, 1, min_interval=0)
         reporter.update("download", 0.42, "18.4 МБ из 44.0 МБ")
-        assert bot.messages[-1][1] == "⏳ Скачиваю · 42% · 18.4 МБ из 44.0 МБ"
+        assert bot.messages[-1][1] == "📥 Скачиваю · ▰▰▰▰▱▱▱▱▱▱ 42% · 18.4 МБ из 44.0 МБ"
         assert bot.edits == []
 
     def test_updates_are_throttled_but_finish_always_lands(self):
@@ -524,7 +526,7 @@ class TestProgress:
         bot = FakeBot()
         reporter = ProgressReporter(bot, 1, min_interval=0, heartbeat=0.05)
         reporter.start("download", "готовлю источник")
-        assert bot.messages[-1][1] == "⏳ Скачиваю · готовлю источник"
+        assert bot.messages[-1][1] == "📥 Скачиваю · готовлю источник"
         deadline = time.time() + 3
         while not bot.edits and time.time() < deadline:
             time.sleep(0.02)
@@ -533,10 +535,10 @@ class TestProgress:
         assert "уже" in bot.edits[0][2] or bot.edits[-1][2] == "✅ Готово"
 
     def test_encode_text_names_the_clip(self):
-        assert ProgressReporter.render("encode", 0.63, "клип 2/3") == "⏳ Кодирую · 63% · клип 2/3"
+        assert ProgressReporter.render("encode", 0.63, "клип 2/3") == "🎬 Кодирую · ▰▰▰▰▰▰▱▱▱▱ 63% · клип 2/3"
 
     def test_fraction_may_be_unknown(self):
-        assert ProgressReporter.render("download", None, "7.2 МБ") == "⏳ Скачиваю · 7.2 МБ"
+        assert ProgressReporter.render("download", None, "7.2 МБ") == "📥 Скачиваю · 7.2 МБ"
 
     def test_bot_passes_progress_to_the_clipper_and_reports_done(self, tmp_path):
         seen = {}
@@ -822,15 +824,18 @@ class FakeBot:
         self.markups: list[dict | None] = []
         self.answered: list[str] = []
         self.edits: list[tuple[int, int, str]] = []
+        self.msg_markups: list[dict | None] = []
         self.parse_modes: list[str | None] = []
 
-    def send_message(self, chat_id, text, parse_mode=None):
+    def send_message(self, chat_id, text, parse_mode=None, reply_markup=None):
         self.messages.append((chat_id, text))
         self.parse_modes.append(parse_mode)
+        self.msg_markups.append(reply_markup)
         return {"message_id": len(self.messages)}
 
-    def edit_message_text(self, chat_id, message_id, text):
+    def edit_message_text(self, chat_id, message_id, text, reply_markup=None):
         self.edits.append((chat_id, message_id, text))
+        self.msg_markups.append(reply_markup)
 
     def get_file(self, file_id):
         self.files_requested = getattr(self, "files_requested", []) + [file_id]
@@ -889,7 +894,7 @@ def make_clipper(tmp_path: Path):
 
 def fake_clip_for_bot(tmp_path):
     def _inner(source, segments, fast, cfg, vertical=False, layout="crop", progress=None,
-               horizontal=0.5):
+               horizontal=0.5, pause_event=None):
         out = tmp_path / "out" / "clip.mp4"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(b"mp4")
@@ -951,7 +956,7 @@ class TestFastButton:
         seen = {}
 
         def fake(source, segments, fast, cfg, vertical=False, layout="crop", progress=None,
-                 horizontal=0.5):
+                 horizontal=0.5, pause_event=None):
             seen["vertical"] = vertical
             return fake_clip_for_bot(tmp_path)(source, segments, fast, cfg)[0], {
                 "path": str(tmp_path / "out" / "clip.mp4"),
@@ -1057,7 +1062,7 @@ class TestWholeVideo:
         seen = {}
 
         def fake(source, segments, fast, cfg, vertical=False, layout="crop", progress=None,
-                 horizontal=0.5):
+                 horizontal=0.5, pause_event=None):
             seen["segments"] = list(segments)
             out = tmp_path / "out" / "whole.mp4"
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -1431,3 +1436,63 @@ class TestTelegramTransport:
     def test_truncated_json_becomes_telegram_error(self):
         with pytest.raises(TelegramError):
             self._bot(ValueError("Expecting value")).call("getMe")
+
+
+class TestControlButtons:
+    """Кнопки ⏸/▶️/✖️ под прогрессом: пауза ffmpeg, продолжение, отмена."""
+
+    def test_keyboard_has_three_actions(self):
+        kb = botmod.control_keyboard("r1")
+        datas = [b["callback_data"] for row in kb["inline_keyboard"] for b in row]
+        assert datas == ["ctl|r1|pause", "ctl|r1|resume", "ctl|r1|cancel"]
+        assert botmod._bar(50) == "▰▰▰▰▰▱▱▱▱▱"
+
+    def test_paused_render_marks_pause(self):
+        text = ProgressReporter.render("encode", 0.5, "клип 1/1", paused=True)
+        assert "⏸ Пауза" in text and "50%" in text
+
+    def test_pause_resume_cancel_callbacks(self, tmp_path, monkeypatch):
+        signals: list[str] = []
+        monkeypatch.setattr(botmod, "_signal_ffmpeg", lambda sig: signals.append(sig))
+        bot = FakeBot()
+        cfg = _cfg(tmp_path)
+        run_id = "run42"
+        botmod.PAUSE_REQUESTED.clear()
+        botmod.STOP_REQUESTED.clear()
+        botmod.CURRENT_RUN.update({"id": run_id, "chat": 1, "reporter": None})
+        def click(action):
+            botmod.handle_control(bot, cfg, {
+                "id": "cb1", "data": f"ctl|{run_id}|{action}",
+                "message": {"chat": {"id": 1}, "message_id": 9},
+            })
+
+        click("pause")
+        assert botmod.PAUSE_REQUESTED.is_set()
+        assert signals == ["STOP"]
+        assert "Пауза" in bot.edits[-1][2]
+        assert "ctl|run42|resume" in json.dumps(bot.msg_markups[-1], ensure_ascii=False)
+        assert cfg.telegram_chat_ids == ()  # чат без белого списка
+
+        click("resume")
+        assert not botmod.PAUSE_REQUESTED.is_set()
+        assert signals[-1] == "CONT"
+        assert "Продолжаю" in bot.edits[-1][2]
+
+        click("cancel")
+        assert botmod.STOP_REQUESTED.is_set()
+        assert "Останавливаю" in bot.edits[-1][2]
+
+        # старая кнопка от завершённой задачи ничего не делает
+        botmod.CURRENT_RUN.update({"id": None, "reporter": None})
+        botmod.STOP_REQUESTED.clear()
+        click("cancel")
+        assert "завершилась" in bot.edits[-1][2]
+        assert not botmod.STOP_REQUESTED.is_set()
+
+    def test_progress_message_carries_buttons(self):
+        bot = FakeBot()
+        reporter = ProgressReporter(bot, 1, min_interval=0, heartbeat=999, run_id="r7")
+        reporter.update("download", 0.42, "18 МБ")
+        assert any("ctl|r7|pause" in json.dumps(m, ensure_ascii=False) for m in bot.msg_markups if m)
+        reporter.finish("✅ Готово")
+        assert bot.msg_markups[-1] == botmod.CLEAR_MARKUP

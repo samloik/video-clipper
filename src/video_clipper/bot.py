@@ -354,25 +354,28 @@ class Telegram:
             payload["offset"] = offset
         return self.call("getUpdates", payload, timeout=long_poll + 20)
 
-    def send_message(self, chat_id: int, text: str, parse_mode: str | None = None) -> dict:
-        payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    def send_message(self, chat_id: int, text: str, parse_mode: str | None = None,
+                     reply_markup: dict | None = None) -> dict:
+        payload: dict = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
         if parse_mode:
             payload["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         return self.call("sendMessage", payload)
 
-    def edit_message_text(self, chat_id: int, message_id: int, text: str) -> None:
+    def edit_message_text(self, chat_id: int, message_id: int, text: str,
+                          reply_markup: dict | None = None) -> None:
         """Rewrite the status message; cosmetic failures must not break the job."""
+        payload: dict = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         try:
-            self.call(
-                "editMessageText",
-                {
-                    "chat_id": chat_id,
-                    "message_id": message_id,
-                    "text": text,
-                    "disable_web_page_preview": True,
-                },
-                timeout=20,
-            )
+            self.call("editMessageText", payload, timeout=20)
         except TelegramError:
             pass
 
@@ -456,6 +459,45 @@ LAST_REQUESTS: dict[int, "Request"] = {}
 # /stop raises this; ffmpeg children of the bot are killed, downloads abort via
 # yt-dlp progress hooks
 STOP_REQUESTED = threading.Event()
+
+# Пауза: ffmpeg-детям шлём SIGSTOP/SIGCONT, скачивание ждёт в прогресс-хуке.
+PAUSE_REQUESTED = threading.Event()
+
+# Текущая нарезка: id (для кнопок), чат и ProgressReporter (показать паузу).
+CURRENT_RUN: dict = {"id": None, "chat": None, "reporter": None}
+
+CLEAR_MARKUP = {"inline_keyboard": []}
+
+
+def _bar(percent: float, width: int = 10) -> str:
+    pct = max(0.0, min(100.0, float(percent or 0.0)))
+    filled = int(round(pct / 100.0 * width))
+    return "▰" * filled + "▱" * (width - filled)
+
+
+def control_keyboard(run_id: str) -> dict:
+    """Кнопки паузы/продолжения/отмены под сообщением прогресса."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "⏸ Остановить", "callback_data": f"ctl|{run_id}|pause"},
+                {"text": "▶️ Продолжить", "callback_data": f"ctl|{run_id}|resume"},
+            ],
+            [{"text": "✖️ Отменить", "callback_data": f"ctl|{run_id}|cancel"}],
+        ]
+    }
+
+
+def _signal_ffmpeg(sig: str) -> int:
+    """Послать сигнал ffmpeg-детям бота: STOP/CONT/TERM."""
+    try:
+        result = subprocess.run(
+            ["pkill", f"-{sig}", "-P", str(os.getpid()), "-f", "ffmpeg"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        return 0 if result.returncode != 0 else 1
+    except (OSError, subprocess.SubprocessError):
+        return 0
 
 
 class JobCancelled(RuntimeError):
@@ -582,6 +624,7 @@ def clip_for_bot(
     layout: str = "crop",
     progress: "Callable[[str, float | None, str], None] | None" = None,
     horizontal: float = 0.5,
+    pause_event=None,
 ) -> tuple[list, dict]:
     """Cut for the bot and keep the source file so a re-cut is instant.
 
@@ -604,6 +647,7 @@ def clip_for_bot(
         keep_source=True,
         cancel_event=STOP_REQUESTED,
         progress=progress,
+        pause_event=pause_event,
     )
     segments = resolve_open_ends_after_download(segments, src)
     whole = not segments
@@ -959,9 +1003,12 @@ class ProgressReporter:
         chat_id: int,
         min_interval: float | None = None,
         heartbeat: float | None = None,
+        run_id: str | None = None,
     ):
         self.bot = bot
         self.chat_id = chat_id
+        self.run_id = run_id
+        self.paused = False
         self.min_interval = PROGRESS_MIN_INTERVAL if min_interval is None else min_interval
         self.heartbeat = PROGRESS_HEARTBEAT if heartbeat is None else heartbeat
         self.message_id: int | None = None
@@ -976,19 +1023,26 @@ class ProgressReporter:
         self._thread: threading.Thread | None = None
 
     @staticmethod
-    def render(stage: str, fraction: float | None, detail: str) -> str:
+    def render(stage: str, fraction: float | None, detail: str, paused: bool = False) -> str:
+        icon = {"download": "📥", "encode": "🎬", "wait": "⏳"}.get(stage, "⏳")
         head = {"download": "Скачиваю", "encode": "Кодирую", "wait": "Жду"}.get(
             stage, stage or "Работаю"
         )
-        parts = [head]
+        parts = [f"{icon} {head}"]
         if fraction is not None:
-            parts.append(f"{fraction * 100:.0f}%")
+            parts.append(f"{_bar(fraction * 100)} {fraction * 100:.0f}%")
         if detail:
             parts.append(detail)
-        return "⏳ " + " · ".join(parts)
+        text = " · ".join(parts)
+        if paused:
+            text += "\n⏸ Пауза"
+        return text
+
+    def _markup(self) -> dict | None:
+        return control_keyboard(self.run_id) if self.run_id else None
 
     def _text(self) -> str:
-        text = self.render(self._stage, self._fraction, self._detail)
+        text = self.render(self._stage, self._fraction, self._detail, paused=self.paused)
         elapsed = time.monotonic() - self._started_at
         if elapsed >= self.heartbeat:
 
@@ -997,7 +1051,7 @@ class ProgressReporter:
 
     def _send(self, text: str) -> bool:
         try:
-            result = self.bot.send_message(self.chat_id, text)
+            result = self.bot.send_message(self.chat_id, text, reply_markup=self._markup())
         except Exception:  # noqa: BLE001 — status must never break the job
             return False
         self.message_id = result.get("message_id") if isinstance(result, dict) else None
@@ -1025,7 +1079,7 @@ class ProgressReporter:
             return
         self._last_at, self._last_text = time.monotonic(), text
         try:
-            self.bot.edit_message_text(self.chat_id, self.message_id, text)
+            self.bot.edit_message_text(self.chat_id, self.message_id, text, reply_markup=self._markup())
         except Exception:  # noqa: BLE001
             pass
 
@@ -1045,12 +1099,16 @@ class ProgressReporter:
 
     def finish(self, text: str = "✅ Готово") -> None:
         self._stop.set()
+        self.paused = False
+        PAUSE_REQUESTED.clear()
+        if self.run_id and CURRENT_RUN.get("id") == self.run_id:
+            CURRENT_RUN.update({"id": None, "reporter": None})
         if self.message_id is None:
             self._send(text)
         elif text != self._last_text:
             self._last_text = text
             try:
-                self.bot.edit_message_text(self.chat_id, self.message_id, text)
+                self.bot.edit_message_text(self.chat_id, self.message_id, text, reply_markup=CLEAR_MARKUP)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1297,9 +1355,13 @@ def handle_message(bot, cfg: Config, message: dict, clipper=None) -> None:
 
     LAST_REQUESTS[chat_id] = request
     STOP_REQUESTED.clear()
+    PAUSE_REQUESTED.clear()
     bot.send_message(chat_id, describe_request(request, duration=duration, title=title))
     bot.send_chat_action(chat_id, "record_video")
-    reporter = ProgressReporter(bot, chat_id)
+    run_id = uuid.uuid4().hex[:8]
+    CURRENT_RUN.update({"id": run_id, "chat": chat_id, "reporter": None})
+    reporter = ProgressReporter(bot, chat_id, run_id=run_id)
+    CURRENT_RUN["reporter"] = reporter
     reporter.start("download", "готовлю источник")
 
     job: dict | None = None
@@ -1345,6 +1407,7 @@ def handle_message(bot, cfg: Config, message: dict, clipper=None) -> None:
                 layout=request.layout,
                 progress=reporter.update,
                 horizontal=request.horizontal,
+                pause_event=PAUSE_REQUESTED,
             )
     except JobCancelled:
         reporter.finish("⛔️ Остановлено")
@@ -1438,6 +1501,61 @@ def handle_message(bot, cfg: Config, message: dict, clipper=None) -> None:
         f"Готово: {len(results)}. Файлы удалю через {cfg.retention_minutes} мин тишины "
         f"(или сразу — /clean).",
     )
+
+
+def handle_control(bot, cfg: Config, callback: dict) -> None:
+    """Кнопки ⏸/▶️/✖️ под прогрессом текущей нарезки.
+
+    Вызывается синхронно из поллера, а не через WORK_SLOT: иначе кнопка ждала бы
+    конца той самой задачи, которую надо поставить на паузу.
+    """
+    data = str(callback.get("data") or "")
+    parts = data.split("|")
+    message = callback.get("message") or {}
+    chat_id = int((message.get("chat") or {}).get("id") or 0)
+    message_id = int(message.get("message_id") or 0)
+    try:
+        bot.call("answerCallbackQuery", {"callback_query_id": callback.get("id")})
+    except TelegramError:
+        pass
+    if len(parts) != 3 or parts[0] != "ctl" or not chat_id:
+        return
+    if cfg.telegram_chat_ids and chat_id not in cfg.telegram_chat_ids:
+        return
+    run_id, action = parts[1], parts[2]
+    if CURRENT_RUN.get("id") != run_id:
+        if message_id:
+            bot.edit_message_text(chat_id, message_id, "Эта задача уже завершилась.", reply_markup=CLEAR_MARKUP)
+        return
+    reporter: ProgressReporter | None = CURRENT_RUN.get("reporter")
+    if action == "pause":
+        PAUSE_REQUESTED.set()
+        _signal_ffmpeg("STOP")
+        if reporter is not None:
+            reporter.paused = True
+        if message_id:
+            bot.edit_message_text(
+                chat_id, message_id, "⏸ Пауза — «▶️ Продолжить» или «✖️ Отменить»",
+                reply_markup=control_keyboard(run_id),
+            )
+    elif action == "resume":
+        PAUSE_REQUESTED.clear()
+        _signal_ffmpeg("CONT")
+        if reporter is not None:
+            reporter.paused = False
+            reporter.update(reporter._stage, reporter._fraction, reporter._detail)
+        if message_id:
+            bot.edit_message_text(chat_id, message_id, "▶️ Продолжаю…",
+                                  reply_markup=control_keyboard(run_id))
+    elif action == "cancel":
+        PAUSE_REQUESTED.clear()
+        if reporter is not None:
+            reporter.paused = False
+        STOP_REQUESTED.set()
+        _signal_ffmpeg("CONT")
+        _signal_ffmpeg("TERM")
+        if message_id:
+            bot.edit_message_text(chat_id, message_id, "⛔ Останавливаю…", reply_markup=CLEAR_MARKUP)
 
 
 def handle_callback(bot, cfg: Config, callback: dict) -> None:
@@ -1612,7 +1730,11 @@ def run_bot(config_path: str | None = None, token_file: Path | None = None) -> i
             offset = int(update["update_id"]) + 1
             try:
                 if update.get("callback_query"):
-                    run_in_worker(handle_callback, bot, cfg, update["callback_query"])
+                    cb = update["callback_query"]
+                    if str(cb.get("data") or "").startswith("ctl|"):
+                        handle_control(bot, cfg, cb)
+                    else:
+                        run_in_worker(handle_callback, bot, cfg, cb)
                 else:
                     run_in_worker(handle_message, bot, cfg, update.get("message") or {})
             except Exception:  # noqa: BLE001 — one bad update must not kill the loop

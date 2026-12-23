@@ -138,6 +138,7 @@ def prepare_source(
     keep_source: bool = False,
     cancel_event: Any = None,
     progress: Callable[[str, float | None, str], None] | None = None,
+    pause_event: Any = None,
 ) -> Source:
     """Return a usable local file for ``source``.
 
@@ -186,7 +187,8 @@ def prepare_source(
                 info=probe_media(str(done), cfg.ffprobe_path),
                 url=source,
             )
-        built = _download(source, cfg, segments or [], keep_source, cancel_event, progress)
+        built = _download(source, cfg, segments or [], keep_source, cancel_event, progress,
+                          pause_event=pause_event)
         if not built.is_temporary:
             _DOWNLOADED[source] = built.path
         return built
@@ -436,6 +438,7 @@ def _download(
     keep_source: bool,
     cancel_event: Any = None,
     progress: Callable[[str, float | None, str], None] | None = None,
+    pause_event: Any = None,
 ) -> Source:
     """Скачать через mediafetch: метаданные, участок или весь ролик, повторы на волне отказов."""
     from mediafetch import fetch as mf_fetch
@@ -450,6 +453,11 @@ def _download(
     mf_cfg = mediafetch_config(cfg)
 
     def report(fraction: float | None, text: str = "") -> None:
+        # Пауза: стоим в прогресс-хуке, поток скачивания ждёт (backpressure).
+        while pause_event is not None and pause_event.is_set():
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("остановлено пользователем")
+            time.sleep(0.2)
         if cancel_event is not None and cancel_event.is_set():
             # mediafetch не знает про отмену — рвём загрузку из прогресс-хука yt-dlp
             raise RuntimeError("остановлено пользователем")
