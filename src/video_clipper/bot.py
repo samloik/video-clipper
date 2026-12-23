@@ -1594,7 +1594,7 @@ def handle_message(bot, cfg: Config, message: dict, clipper=None) -> None:
 def handle_control(bot, cfg: Config, callback: dict) -> None:
     """Кнопки ⏸/▶️/✖️ под прогрессом текущей нарезки.
 
-    Вызывается синхронно из поллера, а не через WORK_SLOT: иначе кнопка ждала бы
+    Вызывается синхронно из поллера, а не через очередь: иначе кнопка ждала бы
     конца той самой задачи, которую надо поставить на паузу.
     """
     data = str(callback.get("data") or "")
