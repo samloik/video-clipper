@@ -1496,3 +1496,62 @@ class TestControlButtons:
         assert any("ctl|r7|pause" in json.dumps(m, ensure_ascii=False) for m in bot.msg_markups if m)
         reporter.finish("✅ Готово")
         assert bot.msg_markups[-1] == botmod.CLEAR_MARKUP
+
+
+class TestQueueNoticeAndRetry:
+    def test_busy_request_is_queued_with_notice(self):
+        import threading
+
+        import video_clipper.bot as botmod
+
+        started = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+
+        def first():
+            started.set()
+            release.wait(5)
+
+        botmod.run_in_worker(first)
+        assert started.wait(5), "первое задание должно начаться"
+
+        def second(bot, cfg, item):
+            done.set()
+
+        bot = FakeBot()
+        botmod.run_in_worker(second, bot, object(), {"chat": {"id": 7}})
+        assert any("очереди" in text for _, text in bot.messages), bot.messages
+        release.set()
+        assert done.wait(5)
+
+    def test_send_retried_after_transport_drop(self):
+        import urllib.error
+
+        from video_clipper.bot import Telegram
+
+        bot = Telegram("token")
+        calls = []
+
+        class Resp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def read(self):
+                return json.dumps(self.payload).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class Opener:
+            def open(self, req, timeout=None):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise urllib.error.URLError("SSL EOF")
+                return Resp({"ok": True, "result": {"message_id": 5}})
+
+        bot._opener = Opener()
+        assert bot.send_message(1, "привет")["message_id"] == 5
+        assert len(calls) == 2

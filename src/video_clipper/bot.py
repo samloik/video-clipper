@@ -25,6 +25,7 @@ import json
 import logging
 import mimetypes
 import os
+import queue
 import re
 import subprocess
 import threading
@@ -358,21 +359,29 @@ class Telegram:
 
     def call(self, method: str, payload: dict | None = None, timeout: int | None = None) -> dict:
         data = json.dumps(payload or {}).encode()
-        req = urllib.request.Request(
-            self._url(method), data=data, headers={"Content-Type": "application/json"}
-        )
-        try:
-            with self._opener.open(req, timeout=timeout or self.timeout) as resp:
-                body = json.loads(resp.read() or b"{}")
-        except urllib.error.HTTPError as exc:
-            raise TelegramError(f"{method}: HTTP {exc.code} {exc.read()[:200]!r}") from exc
         # Туннель до Telegram через SOCKS рвётся молча: прокси закрывает соединение
-        # посреди ответа (RemoteDisconnected, IncompleteRead), иногда приходит
-        # обрезанный JSON. Раньше это вылетало мимо TelegramError, роняло цикл
-        # getUpdates и systemd перезапускал бота (6 рестартов за сутки 22.12.2026).
-        except (urllib.error.URLError, TimeoutError, OSError,
-                http.client.HTTPException, ValueError) as exc:
-            raise TelegramError(f"{method}: {exc}") from exc
+        # посреди ответа (RemoteDisconnected, IncompleteRead, SSL EOF), иногда
+        # приходит обрезанный JSON. Одиночный обрыв раньше съедал ответ бота
+        # человеку целиком («прислал ссылку — ничего не происходит»), поэтому
+        # отправку повторяем. getUpdates не повторяем: у него свой цикл в run_bot.
+        attempts = 1 if method == "getUpdates" else 3
+        body: dict = {}
+        for attempt in range(1, attempts + 1):
+            req = urllib.request.Request(
+                self._url(method), data=data, headers={"Content-Type": "application/json"}
+            )
+            try:
+                with self._opener.open(req, timeout=timeout or self.timeout) as resp:
+                    body = json.loads(resp.read() or b"{}")
+                break
+            except urllib.error.HTTPError as exc:
+                raise TelegramError(f"{method}: HTTP {exc.code} {exc.read()[:200]!r}") from exc
+            except (urllib.error.URLError, TimeoutError, OSError,
+                    http.client.HTTPException, ValueError) as exc:
+                if attempt >= attempts:
+                    raise TelegramError(f"{method}: {exc}") from exc
+                log.warning("%s: обрыв связи (%s) — повтор %d/%d", method, exc, attempt, attempts - 1)
+                time.sleep(0.7 * attempt)
         if not body.get("ok"):
             raise TelegramError(f"{method}: {body.get('description')}")
         return body.get("result", {})
@@ -534,7 +543,12 @@ class JobCancelled(RuntimeError):
 
 # Telegram polling must never wait for ffmpeg: one heavy job at a time runs in a
 # background thread, so buttons and messages keep being accepted meanwhile.
-WORK_SLOT = threading.Semaphore(1)
+# Задания встают в очередь (а не висят молча на семафоре): человек сразу видит,
+# что бот занят и каким по счёту будет его запрос.
+JOB_QUEUE: "queue.Queue[tuple]" = queue.Queue()
+JOB_ACTIVE = threading.Event()
+_WORKER_LOCK = threading.Lock()
+_WORKER_STARTED = False
 FFMPEG_TIMEOUT = 1800
 
 
@@ -605,17 +619,59 @@ def send_video_smart(
     bot.send_video(chat_id, shrunk, caption + " · сжато под лимит", reply_markup=reply_markup)
 
 
+def _worker_loop() -> None:
+    while True:
+        fn, args = JOB_QUEUE.get()
+        JOB_ACTIVE.set()
+        try:
+            fn(*args)
+        except Exception:  # noqa: BLE001 — a failed job must not kill the thread
+            log.exception("Сбой фонового задания")
+        finally:
+            JOB_ACTIVE.clear()
+            JOB_QUEUE.task_done()
+
+
+def _ensure_worker() -> None:
+    global _WORKER_STARTED
+    with _WORKER_LOCK:
+        if not _WORKER_STARTED:
+            threading.Thread(target=_worker_loop, name="clipper-worker", daemon=True).start()
+            _WORKER_STARTED = True
+
+
+def _busy_target(args: tuple) -> tuple[object, int] | None:
+    """(bot, chat_id) из аргументов handle_message/handle_callback, если это запрос из чата."""
+    if len(args) < 3:
+        return None
+    bot, item = args[0], args[2]
+    if not isinstance(item, dict):
+        return None
+    chat = (item.get("chat") or {}).get("id")
+    if not chat and isinstance(item.get("message"), dict):
+        chat = (item["message"].get("chat") or {}).get("id")
+    if not chat or not hasattr(bot, "send_message"):
+        return None
+    return bot, int(chat)
+
+
 def run_in_worker(fn, *args) -> None:
-    """Start ``fn`` in a thread, serialised by WORK_SLOT."""
-
-    def _wrap() -> None:
-        with WORK_SLOT:
+    """Задание в общую очередь: одна нарезка за раз, следующие ждут и знают своё место."""
+    ahead = JOB_QUEUE.qsize() + (1 if JOB_ACTIVE.is_set() else 0)
+    _ensure_worker()
+    JOB_QUEUE.put((fn, args))
+    if ahead:
+        target = _busy_target(args)
+        if target is not None:
+            bot, chat_id = target
             try:
-                fn(*args)
-            except Exception:  # noqa: BLE001 — a failed job must not kill the thread
-                log.exception("Сбой фонового задания")
-
-    threading.Thread(target=_wrap, daemon=True).start()
+                bot.send_message(
+                    chat_id,
+                    f"⏳ Сейчас идёт другой ролик, твой запрос в очереди — {ahead + 1}-й. "
+                    "Начну его сам, как освобожусь.",
+                )
+            except Exception:  # noqa: BLE001 — уведомление не должно ронять приём
+                log.warning("Не смог сообщить об очереди", exc_info=True)
 
 
 def recut_keyboard(
@@ -1346,6 +1402,9 @@ def handle_message(bot, cfg: Config, message: dict, clipper=None) -> None:
             return
     if not request.segments:
         bot.send_message(chat_id, "Таймкодов нет — пришлю ролик целиком.")
+    else:
+        # отклик сразу: сбор метаданных через прокси иногда думает несколько секунд
+        bot.send_message(chat_id, "📥 Принял, смотрю ссылку…")
 
     # Metadata before the download: a wrong end time on a long video used to cost
     # minutes of transfer before the error appeared.
@@ -1766,7 +1825,13 @@ def run_bot(config_path: str | None = None, token_file: Path | None = None) -> i
                     else:
                         run_in_worker(handle_callback, bot, cfg, cb)
                 else:
-                    run_in_worker(handle_message, bot, cfg, update.get("message") or {})
+                    msg = update.get("message") or {}
+                    text = (msg.get("text") or "").strip()
+                    if text.lower().split("@")[0] == "/stop":
+                        # остановку выполняем сразу: в очереди она ждала бы ту самую задачу
+                        handle_message(bot, cfg, msg)
+                    else:
+                        run_in_worker(handle_message, bot, cfg, msg)
             except Exception:  # noqa: BLE001 — one bad update must not kill the loop
                 log.exception("Сбой обработки обновления")
         if time.time() - last_sweep > 60:
