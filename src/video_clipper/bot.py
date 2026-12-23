@@ -1104,6 +1104,7 @@ class ProgressReporter:
         self._fraction: float | None = None
         self._detail = ""
         self._started_at = time.monotonic()
+        self._stage_started = time.monotonic()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -1130,8 +1131,15 @@ class ProgressReporter:
         text = self.render(self._stage, self._fraction, self._detail, paused=self.paused)
         elapsed = time.monotonic() - self._started_at
         if elapsed >= self.heartbeat:
-
             text += f" · уже {human_duration(elapsed)}"
+        # сколько ещё ждать: по доле и времени, прошедшему с начала этапа
+        fraction = self._fraction
+        if fraction is not None and 0.02 <= fraction < 0.98:
+            stage_elapsed = time.monotonic() - self._stage_started
+            if stage_elapsed >= 3:
+                left = stage_elapsed * (1 - fraction) / fraction
+                text += (" · осталось меньше минуты" if left < 60
+                         else f" · осталось ≈ {human_duration(left)}")
         return text
 
     def _send(self, text: str) -> bool:
@@ -1169,6 +1177,8 @@ class ProgressReporter:
             pass
 
     def update(self, stage: str, fraction: float | None = None, detail: str = "") -> None:
+        if stage != self._stage:
+            self._stage_started = time.monotonic()
         self._stage, self._fraction, self._detail = stage, fraction, detail
         if self._stop.is_set():
             return
